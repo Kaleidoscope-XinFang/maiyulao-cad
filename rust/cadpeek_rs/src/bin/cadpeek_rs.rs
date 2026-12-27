@@ -4682,6 +4682,12 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 )?;
                 if json || result["published"] != true {
                     print_json_pretty(&result)?;
+                } else if result["degraded"] == true {
+                    println!("Saved edits to {out} (degraded)");
+                    eprintln!(
+                        "warning: degraded edit {}. Use --strict-lossless to reject lossy writes.",
+                        result["degraded_reasons"]
+                    );
                 } else {
                     println!("Saved verified Model edits to {out}");
                 }
