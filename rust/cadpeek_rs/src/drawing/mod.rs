@@ -21,6 +21,7 @@ pub(crate) use entities::valid_name;
 mod erase;
 mod evidence;
 mod expected;
+mod explode;
 mod field_aliases;
 mod layout_space;
 mod layouts;
