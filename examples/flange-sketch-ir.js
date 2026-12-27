@@ -33,7 +33,16 @@ ir.params({ r_outer: 100, r_bore: 35, bolt_r: 80, bolt_n: 8 });
 ir.primitive("outer", { type: "circle", center: [0, 0], radius: "$r_outer" }, { layer: "OUTER" });
 ir.primitive("bore", { type: "circle", center: [0, 0], radius: "$r_bore" }, { layer: "OUTER" });
 ir.primitive("seed_hole", { type: "circle", center: ["$bolt_r", 0], radius: 9 }, { layer: "HOLES" });
-ir.polarPattern("bolts", { source_node: "seed_hole", count: "$bolt_n", radius: "$bolt_r" }, { layer: "HOLES" });
+// The seed is already the first hole at (bolt_r, 0). Rotate it about the
+// origin for the other positions. A nonzero pattern radius adds a translation.
+ir.polarPattern("bolts", {
+  source_node: "seed_hole",
+  count: "$bolt_n - 1",
+  radius: 0,
+  rotate: true,
+  startDeg: "360 / $bolt_n",
+  stepDeg: "360 / $bolt_n",
+}, { layer: "HOLES" });
 ir.assert("bore_positive", { check: "param_range", param: "r_bore", min: 10, max: 60 });
 ir.evaluate();
 const patch = ir.patchParams({ bolt_n: 12 });
