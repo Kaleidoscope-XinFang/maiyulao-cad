@@ -68,6 +68,24 @@ pub(super) fn parse_bbox_opt(v: Option<&Value>) -> Result<Option<[f64; 4]>, Stri
     }
 }
 
+fn page_cursor(opts: Option<&serde_json::Map<String, Value>>) -> PageCursor {
+    let read = |key: &str| {
+        opts.and_then(|o| o.get(key))
+            .and_then(Value::as_u64)
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+    };
+    PageCursor::new(
+        read("offset").unwrap_or(0),
+        read("limit").unwrap_or(100_000),
+    )
+}
+
+fn include_occluded(opts: Option<&serde_json::Map<String, Value>>) -> bool {
+    opts.and_then(|o| o.get("include_occluded"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 const SUMMARY_MAX_DEPTH: usize = 64;
 const SUMMARY_MAX_MEMO_ENTRIES: usize = 50_000;
 
@@ -724,19 +742,9 @@ impl OpenDocHandle {
             .and_then(|o| o.get("block").or_else(|| o.get("block_name")))
             .and_then(Value::as_str)
             .map(str::to_ascii_lowercase);
-        let offset = opts
-            .and_then(|o| o.get("offset"))
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .unwrap_or(0);
-        let limit = opts
-            .and_then(|o| o.get("limit"))
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .unwrap_or(100_000);
+        let PageCursor { mut offset, limit } = page_cursor(opts);
 
         let mut rows = Vec::new();
-        let mut matched_idx = 0usize;
         for e in self.top_level_space_entities()? {
             let c = e.common();
             let raw_layer = if c.layer.is_empty() { "0" } else { c.layer.as_str() };
@@ -771,13 +779,9 @@ impl OpenDocHandle {
                 }
             }
 
-            if matched_idx < offset {
-                matched_idx += 1;
+            if offset > 0 {
+                offset -= 1;
                 continue;
-            }
-            matched_idx += 1;
-            if rows.len() >= limit {
-                break;
             }
 
             let mut map = serde_json::Map::new();
@@ -819,6 +823,9 @@ impl OpenDocHandle {
                 map.insert("text".into(), json!(txt));
             }
             rows.push(Value::Object(map));
+            if limit != 0 && rows.len() >= limit {
+                break;
+            }
         }
         Ok(Value::Array(rows))
     }
@@ -841,20 +848,6 @@ impl OpenDocHandle {
             .and_then(|o| o.get("regex"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let include_occluded = opts
-            .and_then(|o| o.get("include_occluded"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let limit = opts
-            .and_then(|o| o.get("limit"))
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .unwrap_or(100_000);
-        let offset = opts
-            .and_then(|o| o.get("offset"))
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .unwrap_or(0);
 
         let filter = SceneQueryFilter {
             bbox,
@@ -862,13 +855,13 @@ impl OpenDocHandle {
             etypes: &etypes,
             block_name: block,
             text_filter: text_pat.map(|p| (p, is_regex)),
-            include_occluded,
+            include_occluded: include_occluded(opts),
             include_hidden_layers: include_hidden,
         };
         let res = crate::scene_ir::query_scene_entities_in_scene_with_opts(
             &sc,
             &filter,
-            PageCursor::new(offset, limit),
+            page_cursor(opts),
             true,
         )?;
         let rows: Vec<Value> = res
@@ -889,18 +882,18 @@ impl OpenDocHandle {
         let regex_pat = opts.and_then(|o| o.get("regex")).and_then(Value::as_str);
         let etypes = vec!["ANY_TEXT".to_owned()];
         let filter = SceneQueryFilter {
-            bbox: None,
+            bbox: parse_bbox_opt(opts.and_then(|o| o.get("bbox")))?,
             layers: &layers,
             etypes: &etypes,
             block_name: None,
             text_filter: regex_pat.map(|p| (p, true)),
-            include_occluded: false,
+            include_occluded: include_occluded(opts),
             include_hidden_layers: include_hidden,
         };
         let res = crate::scene_ir::query_scene_entities_in_scene_with_opts(
             &sc,
             &filter,
-            PageCursor::new(0, 100_000),
+            page_cursor(opts),
             true,
         )?;
         let rows: Vec<Value> = res

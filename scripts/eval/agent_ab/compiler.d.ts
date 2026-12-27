@@ -159,17 +159,25 @@ declare namespace cad {
   }
   interface DuplicateSegmentGroup { layer: string; p1: Pt; p2: Pt; length: number; count: number; handles: string[]; }
 
+  interface DocPageOptions {
+    /** Skip this many matching rows after filtering (default 0). */
+    offset?: number;
+    /** Maximum rows to return (default 100000). Use 0 for all remaining rows. */
+    limit?: number;
+  }
   interface DrawingDoc {
     readonly path: string;
     readonly layout: string;
     summary(opts?: { include_frames?: boolean }): DocSummary;
     hiddenLayers(): HiddenLayerSummary;
     snapshotVersion(): string;
-    entities(opts?: { type?: string | string[]; layer?: string | string[]; block?: string; bbox?: number[] | string; text?: string; regex?: boolean; include_hidden?: boolean; expand_blocks?: boolean; limit?: number }): EntityInfo[];
-    /** Unexploded top-level space entities (counts each INSERT as 1; whereas entities() expands block children). */
+    /** Expanded scene order by anchor (y descending, x ascending, handle). Use expand_blocks: false for rawEntities behavior. */
+    entities(opts?: DocPageOptions & { type?: string | string[]; layer?: string | string[]; block?: string; bbox?: number[] | string; text?: string; regex?: boolean; include_hidden?: boolean; include_occluded?: boolean; expand_blocks?: boolean }): EntityInfo[];
     lineage(opts: { id: string } | { handle: string }): (EntityLineage & { children: string[] }) | null;
-    rawEntities(opts?: { lineage?: boolean; type?: string | string[]; layer?: string | string[]; block?: string; include_hidden?: boolean; offset?: number; limit?: number }): RawEntityInfo[];
-    texts(opts?: { layer?: string | string[]; regex?: string; include_hidden?: boolean }): Array<{ handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; text: string; x: number; y: number; height: number; rotation: number; bbox: number[] }>;
+    /** Top-level entities in drawing order, counting each INSERT once. */
+    rawEntities(opts?: DocPageOptions & { lineage?: boolean; type?: string | string[]; layer?: string | string[]; block?: string; include_hidden?: boolean }): RawEntityInfo[];
+    /** Same anchor order as entities({ type: "ANY_TEXT" }). */
+    texts(opts?: DocPageOptions & { layer?: string | string[]; regex?: string; bbox?: number[] | string; include_hidden?: boolean; include_occluded?: boolean }): Array<{ handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; text: string; x: number; y: number; height: number; rotation: number; bbox: number[] }>;
     dimensions(opts?: { layer?: string | string[]; include_hidden?: boolean }): DimInfo[];
     inserts(opts?: { block?: string; layer?: string | string[]; include_hidden?: boolean }): InsertInfo[];
     loops(opts?: { layer?: string | string[]; bbox?: number[] | string }): LoopInfo[];
