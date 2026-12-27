@@ -3,7 +3,7 @@
 //! where `code` is an executable `new cad.Drawing(...)` JavaScript skeleton for round-trip editing.
 
 use crate::scene_ir::NormalizedScene;
-use acadrust::{CadDocument, EntityType};
+use acadrust::{types::Transparency, CadDocument, Color, EntityType};
 use petgraph::unionfind::UnionFind;
 use rstar::primitives::GeomWithData;
 use rstar::RTree;
@@ -43,7 +43,7 @@ struct EmitTarget<'a> {
 struct EntityMeta<'a> {
     handle: &'a str,
     raw_layer: &'a str,
-    color: Option<u8>,
+    appearance: Appearance,
 }
 
 /// Explicit entity-level ACI override (`1..=255`). `ByLayer`, `ByBlock`, `None`, and RGB return `None`.
@@ -72,10 +72,77 @@ pub(super) fn fmt_lineweight_opt(weight: acadrust::types::LineWeight) -> String 
     }
 }
 
-/// Attach an explicit ACI color field to a serialized entity JSON record when present.
-pub(super) fn apply_json_color(rec: &mut Value, color: Option<u8>) {
-    if let Some(c) = color {
-        rec["color"] = json!(c);
+/// Preserve inheritance as well as appearance. An omitted color / transparency
+/// means ByLayer, which differs from both ByBlock and an explicit opaque override.
+#[derive(Clone, Copy)]
+pub(super) struct Appearance {
+    color: Color,
+    transparency: Transparency,
+}
+
+impl Appearance {
+    pub(super) fn new(c: &acadrust::entities::EntityCommon, aci: Option<u8>) -> Self {
+        Self { color: aci.map_or(c.color, Color::Index), transparency: c.transparency }
+    }
+
+    pub(super) fn js(self) -> String {
+        let mut suffix = match self.color {
+            Color::Index(i) if i > 0 => fmt_color_opt(Some(i)),
+            Color::ByBlock => ", color: \"ByBlock\"".to_owned(),
+            Color::Rgb { r, g, b } => format!(", color: {{ rgb: [{r}, {g}, {b}] }}"),
+            _ => String::new(),
+        };
+        if let Some(value) = transparency_option(self.transparency) {
+            let _ = write!(suffix, ", transparency: {value}");
+        }
+        suffix
+    }
+
+    /// Keep the entity record's numeric ACI contract. The executable Drawing
+    /// options use a nested RGB value instead (see 'options').
+    pub(super) fn record(self, rec: &mut Value) {
+        match self.color {
+            Color::Index(i) if i > 0 => rec["color"] = json!(i),
+            Color::ByBlock => rec["color_mode"] = json!("ByBlock"),
+            Color::Rgb { r, g, b } => rec["rgb"] = json!([r, g, b]),
+            _ => {}
+        }
+        record_transparency(rec, self.transparency);
+    }
+
+    pub(super) fn options(self, opts: &mut Value) {
+        match self.color {
+            Color::Index(i) if i > 0 => opts["color"] = json!(i),
+            Color::ByBlock => opts["color"] = json!("ByBlock"),
+            Color::Rgb { r, g, b } => opts["color"] = json!({ "rgb": [r, g, b] }),
+            _ => {}
+        }
+        if let Some(value) = transparency_option(self.transparency) {
+            opts["transparency"] = value;
+        }
+    }
+}
+
+// Drawing accepts integer percentage points in 0..=90. An arbitrary imported
+// alpha byte need not be representable. Never silently report exact replay.
+fn transparency_option(t: Transparency) -> Option<Value> {
+    match t {
+        Transparency::ByLayer => None,
+        Transparency::ByBlock => Some(json!("ByBlock")),
+        Transparency::Explicit(_) => Some(json!(t.as_percent_points().min(90.0) as u8)),
+    }
+}
+
+fn loses_transparency(t: Transparency) -> bool {
+    t.is_explicit() && Transparency::from_percent_points(t.as_percent_points().min(90.0)) != t
+}
+
+fn record_transparency(rec: &mut Value, t: Transparency) {
+    if let Some(value) = transparency_option(t) {
+        rec["transparency"] = value;
+        if loses_transparency(t) {
+            rec["transparency_alpha"] = json!(t.alpha());
+        }
     }
 }
 
@@ -351,7 +418,7 @@ pub(super) fn emit_curve_js(
     linetype_opt: &str,
     code: &mut String,
 ) -> Result<bool, &'static str> {
-    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str() + linetype_opt;
+    let color_opt = Appearance::new(e.common(), None).js() + fmt_lineweight_opt(e.common().line_weight).as_str() + linetype_opt;
     let layer_opt = format!("{{ layer: {}{color_opt} }}", js_str(layer));
     match e {
         EntityType::Line(l) => {
@@ -554,7 +621,7 @@ pub(super) fn curve_to_json(e: &EntityType, handle: &str, layer: &str) -> Option
     if let Some(n) = normal {
         ent["normal"] = json!(n);
     }
-    apply_json_color(&mut ent, explicit_entity_aci(e.common()));
+    Appearance::new(e.common(), None).record(&mut ent);
     Some(ent)
 }
 
@@ -580,7 +647,7 @@ pub(super) fn text_justify_opt(t: &acadrust::entities::Text) -> &'static str {
 }
 
 fn emit_text_js(e: &EntityType, target: &str, layer: &str, extra_opt: &str, code: &mut String) -> Result<bool, &'static str> {
-    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str() + extra_opt;
+    let color_opt = Appearance::new(e.common(), None).js() + fmt_lineweight_opt(e.common().line_weight).as_str() + extra_opt;
     match e {
         EntityType::Text(t) => {
             let (x, y) = crate::text_anchor_ocs(t);
@@ -640,13 +707,13 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, extra_opt: &str, code
 struct DimEmitCtx<'a> {
     handle: &'a str,
     layer: &'a str,
-    color: Option<u8>,
+    appearance: Appearance,
     entities_json: &'a mut Vec<Value>,
     code: &'a mut String,
 }
 
 fn emit_linear_dim(dl: &acadrust::entities::DimensionLinear, ctx: &mut DimEmitCtx<'_>) -> bool {
-    let color_opt = fmt_color_opt(ctx.color);
+    let color_opt = ctx.appearance.js();
     let rot_deg = dl.rotation.to_degrees().rem_euclid(360.0);
     let theta = if rot_deg > 0.0 && rot_deg < 360.0 {
         rot_deg.to_radians()
@@ -670,7 +737,7 @@ fn emit_linear_dim(dl: &acadrust::entities::DimensionLinear, ctx: &mut DimEmitCt
         "rotation_deg": rot_deg,
         "dim_line_point": [dl.definition_point.x, dl.definition_point.y],
     });
-    apply_json_color(&mut rec, ctx.color);
+    ctx.appearance.record(&mut rec);
     ctx.entities_json.push(rec);
     if !span.is_finite()
         || !proj.is_finite()
@@ -696,7 +763,7 @@ fn emit_linear_dim(dl: &acadrust::entities::DimensionLinear, ctx: &mut DimEmitCt
 }
 
 fn emit_aligned_dim(da: &acadrust::entities::DimensionAligned, ctx: &mut DimEmitCtx<'_>) -> bool {
-    let color_opt = fmt_color_opt(ctx.color);
+    let color_opt = ctx.appearance.js();
     let (dx, dy) = (da.second_point.x - da.first_point.x, da.second_point.y - da.first_point.y);
     let len = dx.hypot(dy);
     let mut rec = json!({
@@ -708,7 +775,7 @@ fn emit_aligned_dim(da: &acadrust::entities::DimensionAligned, ctx: &mut DimEmit
         "to": [da.second_point.x, da.second_point.y],
         "dim_line_point": [da.definition_point.x, da.definition_point.y],
     });
-    apply_json_color(&mut rec, ctx.color);
+    ctx.appearance.record(&mut rec);
     ctx.entities_json.push(rec);
     if !len.is_finite() || len <= 1e-9 {
         return false;
@@ -741,7 +808,7 @@ fn emit_radial_dim(
 ) -> bool {
     let (center, target) = pts;
     let offset = leader_len.max(0.0);
-    let color_opt = fmt_color_opt(ctx.color);
+    let color_opt = ctx.appearance.js();
     let mut rec = json!({
         "handle": ctx.handle,
         "type": "dimension",
@@ -751,7 +818,7 @@ fn emit_radial_dim(
         "to": [target.x, target.y],
         "offset": offset,
     });
-    apply_json_color(&mut rec, ctx.color);
+    ctx.appearance.record(&mut rec);
     ctx.entities_json.push(rec);
     if (target.x - center.x).hypot(target.y - center.y) <= 1e-9 {
         return false;
@@ -780,7 +847,7 @@ pub(super) fn decompile_dimension_entity(
     let mut ctx = DimEmitCtx {
         handle,
         layer,
-        color,
+        appearance: Appearance::new(&d.base().common, color),
         entities_json,
         code,
     };
@@ -798,7 +865,7 @@ pub(super) fn decompile_dimension_entity(
                 da,
                 ctx.handle,
                 ctx.layer,
-                ctx.color,
+                ctx.appearance,
                 ctx.entities_json,
                 ctx.code,
             )
@@ -907,6 +974,7 @@ struct EmittedLayers {
     json: Vec<Value>,
     map: HashMap<String, String>,
     lost_linetypes: usize,
+    lost_transparency: usize,
     linetype_defs: Vec<(String, String)>,
 }
 
@@ -915,6 +983,7 @@ fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, in
     let mut linetype_defs: Vec<(String, String)> = Vec::new();
     let mut layer_code = String::new();
     let mut lost_linetypes = 0usize;
+    let mut lost_transparency = 0usize;
     let mut layer_map: HashMap<String, String> = HashMap::new();
     let mut used_lower: HashSet<String> = HashSet::new();
     used_lower.insert("0".to_owned());
@@ -951,18 +1020,34 @@ fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, in
         if let Some(rgb) = rgb {
             entry["rgb"] = json!(rgb);
         }
+        let tr = ly.transparency;
+        if !tr.is_opaque() {
+            record_transparency(&mut entry, tr);
+        }
+        if loses_transparency(tr) || tr.is_by_block() {
+            lost_transparency += 1;
+        }
         if safe != ly.name {
             entry["emitted_name"] = json!(safe);
         }
         layers_json.push(entry);
-        if include_code && safe != "0" && !ly.name.eq_ignore_ascii_case("0") {
+        // A layer mapped to "0" by the cap must never redefine layer zero.
+        let custom_zero = ly.name == "0" && (rgb.is_some() || color != 7 || !tr.is_opaque());
+        if include_code && (safe != "0" || custom_zero) {
             let weight = match ly.line_weight {
                 acadrust::types::LineWeight::Value(n) => format!(", lineweight: {n}"),
                 _ => String::new(),
             };
             let linetype = layer_linetype_opt(doc, &ly.line_type, &mut linetype_defs, &mut lost_linetypes);
             let plot = if ly.is_plottable { "" } else { ", plot: false" };
-            let _ = writeln!(layer_code, "d.layer({}, {{ color: {color}{weight}{linetype}{plot} }});", js_str(&safe));
+            let mut appearance = match rgb {
+                Some([r, g, b]) => format!("rgb: [{r}, {g}, {b}]"),
+                None => format!("color: {color}"),
+            };
+            if tr.is_explicit() && !tr.is_opaque() {
+                let _ = write!(appearance, ", transparency: {}", tr.as_percent_points().min(90.0));
+            }
+            let _ = writeln!(layer_code, "d.layer({}, {{ {appearance}{weight}{linetype}{plot} }});", js_str(&safe));
         }
     }
     // Linetypes that objects set for themselves. A loss is counted per object
@@ -976,7 +1061,7 @@ fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, in
         let _ = writeln!(code, "{def}");
     }
     code.push_str(&layer_code);
-    EmittedLayers { json: layers_json, map: layer_map, lost_linetypes, linetype_defs }
+    EmittedLayers { json: layers_json, map: layer_map, lost_linetypes, lost_transparency, linetype_defs }
 }
 
 /// Linetype names set by the objects that will be emitted: the visible
@@ -1147,6 +1232,9 @@ fn emit_referenced_blocks(
                 emit_text_js(ent, "b", &layer, &extra, &mut body).unwrap_or(false)
             };
             if emitted {
+                if loses_transparency(ent.common().transparency) {
+                    ctx.skip("ENTITY_TRANSPARENCY");
+                }
                 count += 1;
             } else if let Some(reason) = refused {
                 ctx.skip(reason);
@@ -1186,6 +1274,10 @@ fn emit_single_entity(
     let raw_layer = scene.layers.canonical_name(&c.layer);
     let safe_layer = ctx.safe_layer(raw_layer);
     let color = explicit_entity_aci(c);
+    let appearance = Appearance::new(c, color);
+    if loses_transparency(c.transparency) {
+        ctx.skip("ENTITY_TRANSPARENCY");
+    }
     if ctx.emitted_count >= MAX_EMITTED_ENTITIES {
         ctx.skip("entity_cap_exceeded");
         return;
@@ -1217,7 +1309,7 @@ fn emit_single_entity(
                 if !st.is_empty() && !st.eq_ignore_ascii_case("standard") {
                     rec["style"] = json!(doc.text_styles.get(st).map_or(st, |ts| ts.name.as_str()));
                 }
-                apply_json_color(&mut rec, color);
+                appearance.record(&mut rec);
                 list.push(rec);
             }
             let extra = format!("{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c));
@@ -1238,7 +1330,7 @@ fn emit_single_entity(
                 if !st.is_empty() && !st.eq_ignore_ascii_case("standard") {
                     rec["style"] = json!(doc.text_styles.get(st).map_or(st, |ts| ts.name.as_str()));
                 }
-                apply_json_color(&mut rec, color);
+                appearance.record(&mut rec);
                 list.push(rec);
             }
             let extra = format!("{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c));
@@ -1282,7 +1374,7 @@ fn emit_single_entity(
                 &EntityMeta {
                     handle: &handle,
                     raw_layer,
-                    color,
+                    appearance,
                 },
                 ctx,
                 target,
@@ -1297,8 +1389,8 @@ fn emit_insert_or_skip(
     ctx: &mut EmitCtx,
     target: &mut EmitTarget<'_>,
 ) {
-    let (handle, raw_layer, color) = (meta.handle, meta.raw_layer, meta.color);
-    let color_opt = fmt_color_opt(color);
+    let EntityMeta { handle, raw_layer, appearance } = meta;
+    let color_opt = appearance.js();
     let entities_json = &mut *target.entities_json;
     let code = &mut *target.code;
     let Some(ins) = cad_kernel::as_insert(e) else {
@@ -1320,7 +1412,7 @@ fn emit_insert_or_skip(
             "rotation_deg": ins.rotation.to_degrees(),
             "scale_x": sx, "scale_y": sy, "attributes": attrs,
         });
-        apply_json_color(&mut rec, color);
+        appearance.record(&mut rec);
         list.push(rec);
     }
     let Some(safe_blk) = ctx.block_map.get(&ins.block_name.to_ascii_lowercase()) else {
@@ -1606,6 +1698,9 @@ pub(super) fn decompile_document_with_opts(
         linetype_defs: layers.linetype_defs,
         text_style_defs,
     };
+    for _ in 0..layers.lost_transparency {
+        ctx.skip("LAYER_TRANSPARENCY");
+    }
     for _ in 0..lost_linetypes {
         ctx.skip("LAYER_LINETYPE");
     }
