@@ -269,3 +269,57 @@ fn render_warns_when_legacy_drawing_has_gradient_exceeding_two_colors() {
         out.degraded_reasons
     );
 }
+
+#[test]
+fn edited_layers_keep_the_same_color_and_transparency_as_new_layers() {
+    let ws = hermetic_tempdir();
+    let result = eval(
+        ws.path(),
+        r#"
+        return ["dxf", "dwg"].map(ext => {
+            const d = new cad.Drawing({ units: "mm" });
+            d.line(0, 0, 100, 0).save("base." + ext);
+            const tx = cad.open("base." + ext).beginEdit();
+            tx.layer("GLASS", { rgb: [12, 180, 240], transparency: 50 });
+            tx.layer("INDEX", { color: 3, plot: false });
+            tx.line(0, 10, 100, 10, { layer: "GLASS" });
+            tx.line(0, 20, 100, 20, { layer: "INDEX" });
+            return tx.commit("edited." + ext, { strict: true }).published;
+        });
+        "#,
+    );
+    assert_eq!(result, serde_json::json!([true, true]));
+    for doc in [
+        DxfReader::from_file(ws.path().join("edited.dxf")).unwrap().read().unwrap(),
+        DwgReader::from_file(ws.path().join("edited.dwg")).unwrap().read().unwrap(),
+    ] {
+        let glass = doc.layers.get("GLASS").unwrap();
+        assert_eq!(glass.color, Color::from_rgb(12, 180, 240));
+        assert_eq!(glass.transparency, Transparency::from_percent_points(50.0));
+        let index = doc.layers.get("INDEX").unwrap();
+        assert_eq!(index.color, Color::from_index(3));
+        assert!(!index.is_plottable);
+    }
+}
+
+#[test]
+fn invalid_layer_options_do_not_add_an_edit_step() {
+    let ws = hermetic_tempdir();
+    let result = eval(
+        ws.path(),
+        r#"
+        const d = new cad.Drawing({ units: "mm" });
+        d.line(0, 0, 100, 0).save("base.dxf");
+        const tx = cad.open("base.dxf").beginEdit();
+        const errors = [{ rbg: [4, 5, 6] }, { color: "red" }, { plot: 1 }].map(opts => {
+            try { tx.layer("CHECK", opts); return "accepted"; }
+            catch (e) { return e.code; }
+        });
+        tx.layer("CHECK", { color: 5 }).line(0, 10, 100, 10, { layer: "CHECK" });
+        return [errors, tx.commit("copy.dxf").published];
+        "#,
+    );
+    assert_eq!(result, serde_json::json!([
+        ["COACH_UNKNOWN_OPTION", "COACH_INVALID_COLOR", "COACH_INVALID_OPTIONS"], true
+    ]));
+}
