@@ -202,7 +202,7 @@ declare namespace cad {
 
   class Drawing {
     constructor(opts?: { units?: string; version?: DwgFormatVersion | string; dwg_version?: DwgFormatVersion | string; max_entities?: number; max_geometry_budget?: number; font_file?: string; bigfont_file?: string; dimension_height?: number; point_display_mode?: number; point_display_size?: number; wipeout_frame?: number });
-    layer(name: string, opts?: { color?: number; linetype?: string; lineweight?: number | string; plot?: boolean }): this;
+    layer(name: string, opts?: { color?: number; rgb?: [number, number, number]; linetype?: string; lineweight?: number | string; transparency?: number | string; plot?: boolean }): this;
     linetype(name: string, pattern: number[], opts?: { description?: string }): this;
     /** Default `decimals` is `3`; pass `decimals: 0` for integer annotations. Supports `based_on` inheritance when enabled. */
     dimStyle(name: string, opts: { text_height: number; arrow_size?: number; arrow_type?: string; extension_offset?: number; extension_length?: number; text_gap?: number; decimals?: number }): this;
@@ -276,7 +276,7 @@ declare namespace cad {
   }
 
   class EditTransaction {
-    layer(name: string, opts?: { color?: number; linetype?: string; lineweight?: number | string; plot?: boolean }): this;
+    layer(name: string, opts?: { color?: number; rgb?: [number, number, number]; linetype?: string; lineweight?: number | string; transparency?: number | string; plot?: boolean }): this;
     block(name: string, builder: ((b: Drawing) => void) | object[], opts?: { base_point?: Pt }): this;
     /** `layout` in the spec names an existing sheet. Without it the object goes to Model. */
     add(entitySpec: object): this;
