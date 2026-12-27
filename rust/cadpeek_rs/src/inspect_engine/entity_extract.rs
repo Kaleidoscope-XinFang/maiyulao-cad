@@ -1,8 +1,7 @@
 use acadrust::objects::ObjectType;
 use acadrust::EntityType;
-use std::collections::HashSet;
 
-use super::context::{DocViewContext, ExtractionAccum, Rotation2D};
+use super::context::{DocViewContext, ExtractionAccum, ProxyBanners, Rotation2D};
 use super::norm_coord;
 use crate::dimensions_scale::{
     estimate_cad_text_width, mtext_entity_visual_center_wcs, text_entity_visual_center_ocs,
@@ -44,9 +43,8 @@ impl EntityPlacement<'_> {
 
 /// Shared mutable output buffers for text extraction across top-level, block, viewport, and paper passes.
 pub(crate) struct TextExtractTarget<'a> {
-    pub referenced_styles: &'a mut HashSet<String>,
     pub texts: &'a mut Vec<TextItem>,
-    pub proxy_banners_filtered: &'a mut usize,
+    pub proxy_banners_filtered: &'a mut ProxyBanners,
 }
 
 pub(crate) fn extract_text_entity(
@@ -57,9 +55,6 @@ pub(crate) fn extract_text_entity(
     target: &mut TextExtractTarget<'_>,
 ) {
     let sc = placement.mat.scale_est();
-    target
-        .referenced_styles
-        .insert(t.style.to_ascii_lowercase());
     let sfont = ctx.primary_decode_font(&t.style);
     let txt = ctx
         .decode_ctx
@@ -110,9 +105,6 @@ pub(crate) fn extract_mtext_entity(
     target: &mut TextExtractTarget<'_>,
 ) {
     let sc = placement.mat.scale_est();
-    target
-        .referenced_styles
-        .insert(m.style.to_ascii_lowercase());
     let sfont = ctx.primary_decode_font(&m.style);
     let txt = ctx
         .decode_ctx
@@ -163,9 +155,6 @@ pub(crate) fn extract_attrib_entity(
     if att.flags.invisible || att.common.invisible {
         return;
     }
-    target
-        .referenced_styles
-        .insert(att.text_style.to_ascii_lowercase());
     let sfont = ctx.primary_decode_font(&att.text_style);
     let txt = ctx.decode_ctx.extract_attrib_text(ctx.doc, att, sfont);
     if txt.is_empty() {
@@ -218,9 +207,6 @@ pub(crate) fn extract_block_const_attdef(
     if !(placement.depth > 0 && attdef.flags.constant && !attdef.flags.invisible) {
         return;
     }
-    target
-        .referenced_styles
-        .insert(attdef.text_style.to_ascii_lowercase());
     let txt = ctx.decode_ctx.extract_attdef_text(
         ctx.doc,
         attdef,
@@ -445,7 +431,7 @@ pub(crate) fn extract_block_proxy_or_tarch(
                     continue;
                 }
                 if ctx.proxy_banners.is_proxy_banner(&txt, &pf.class_name) {
-                    *target.proxy_banners_filtered += 1;
+                    target.proxy_banners_filtered.record(decoded_tarch.is_some());
                     continue;
                 }
                 let (wx, wy) = placement.mat.apply(tx, ty);
@@ -567,7 +553,6 @@ pub(crate) fn extract_top_proxy_or_tarch(
     if !has_real_proxy_texts {
         if let Some(dec) = decoded_tarch.as_ref() {
             let mut target = TextExtractTarget {
-                referenced_styles: &mut accum.referenced_styles,
                 texts: &mut accum.texts,
                 proxy_banners_filtered: &mut accum.proxy_banners_filtered,
             };
@@ -612,7 +597,7 @@ pub(crate) fn extract_top_proxy_or_tarch(
                     continue;
                 }
                 if ctx.proxy_banners.is_proxy_banner(&txt, &pf.class_name) {
-                    accum.proxy_banners_filtered += 1;
+                    accum.proxy_banners_filtered.record(decoded_tarch.is_some());
                     continue;
                 }
                 let (wx, wy) = placement.mat.apply(tx, ty);

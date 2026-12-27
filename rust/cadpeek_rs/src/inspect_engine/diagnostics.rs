@@ -1,5 +1,5 @@
-use acadrust::{CadDocument, EntityType};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use acadrust::EntityType;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use super::context::{DocViewContext, ExtractionAccum};
@@ -126,62 +126,6 @@ pub(crate) fn build_other_layout_hints(
     (rich_other_layouts, other_layouts)
 }
 
-/// Collect missing referenced `.shx` font filenames against the document's `ShxFontRegistry`.
-pub(crate) fn collect_missing_shx_fonts(
-    doc: &CadDocument,
-    shx_reg: &crate::shx_font::ShxFontRegistry,
-    referenced_styles: &HashSet<String>,
-    entity_types: &BTreeMap<String, usize>,
-) -> Vec<String> {
-    let mut missing_shx_seen: HashSet<String> = HashSet::new();
-    let mut missing_shx_fonts: Vec<String> = Vec::new();
-    // With no direct text, dimensions, inserts and viewports can still reference styles.
-    let check_all_styles = referenced_styles.is_empty()
-        && entity_types.keys().any(|kind| {
-            !matches!(
-                kind.as_str(),
-                "LINE"
-                    | "ARC"
-                    | "CIRCLE"
-                    | "ELLIPSE"
-                    | "SPLINE"
-                    | "POINT"
-                    | "LWPOLYLINE"
-                    | "POLYLINE"
-                    | "SOLID"
-                    | "3DFACE"
-            )
-        });
-    for ts in doc.text_styles.iter().filter(|ts| {
-        check_all_styles || referenced_styles.contains(&ts.name.to_ascii_lowercase())
-    }) {
-        for (fname, is_big) in [(&ts.font_file, false), (&ts.big_font_file, true)] {
-            let trimmed = fname.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let lower = trimmed.to_ascii_lowercase();
-            let is_ttf =
-                lower.ends_with(".ttf") || lower.ends_with(".ttc") || lower.ends_with(".otf");
-            if is_ttf {
-                continue;
-            }
-            if lower.ends_with(".shx") || is_big || !lower.contains('.') {
-                if shx_reg.get(trimmed).is_none() && missing_shx_seen.insert(lower) {
-                    let base = trimmed
-                        .rsplit(['/', '\\'])
-                        .next()
-                        .unwrap_or(trimmed)
-                        .to_string();
-                    missing_shx_fonts.push(base);
-                }
-            }
-        }
-    }
-    missing_shx_fonts.sort();
-    missing_shx_fonts
-}
-
 /// Counts of custom/proxy entities actually resolved during active layout extraction.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DecodedCustomCounts {
@@ -206,32 +150,51 @@ pub(crate) fn unresolved_custom_flags(
     (unresolved_tianzheng, unresolved_unknown)
 }
 
+/// Custom objects that this layout shows without their real geometry.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct UnresolvedCounts {
+    pub unrendered_ole: usize,
+    pub unknown_entities: usize,
+    pub unextracted_proxy: usize,
+    /// Proxies that show a class banner and a box, which an application writes when it cannot
+    /// draw its object.
+    pub proxy_banners: usize,
+}
+
+impl UnresolvedCounts {
+    fn new(unrendered_ole: usize, unknown_entities: usize, accum: &ExtractionAccum) -> Self {
+        Self {
+            unrendered_ole,
+            unknown_entities,
+            unextracted_proxy: accum.unextracted_proxy_count,
+            proxy_banners: accum.proxy_banners_filtered.undecoded,
+        }
+    }
+}
+
 /// Pure priority decision for ODA fallback recommendation.
 pub(crate) fn resolve_oda_fallback(
     solid_3d: &Solid3DDominance,
-    unrendered_ole: usize,
     tianzheng_suspected: bool,
-    unknown_entities: usize,
-    unextracted_proxy_count: usize,
+    counts: UnresolvedCounts,
 ) -> (bool, Option<String>) {
     if solid_3d.dominant {
-        (true, solid_3d.reason.clone())
-    } else if unrendered_ole > 0 {
-        (true, Some(format!("ole2frame_unrendered({unrendered_ole})")))
-    } else if tianzheng_suspected {
-        (true, Some("tianzheng_suspected".to_string()))
-    } else if unknown_entities > 0 {
-        (true, Some(format!("unknown_entities({unknown_entities})")))
-    } else if unextracted_proxy_count > 0 {
-        (
-            true,
-            Some(format!(
-                "unextracted_proxy_entities({unextracted_proxy_count})"
-            )),
-        )
-    } else {
-        (false, None)
+        return (true, solid_3d.reason.clone());
     }
+    let reason = if counts.unrendered_ole > 0 {
+        format!("ole2frame_unrendered({})", counts.unrendered_ole)
+    } else if tianzheng_suspected {
+        "tianzheng_suspected".to_string()
+    } else if counts.unknown_entities > 0 {
+        format!("unknown_entities({})", counts.unknown_entities)
+    } else if counts.unextracted_proxy > 0 {
+        format!("unextracted_proxy_entities({})", counts.unextracted_proxy)
+    } else if counts.proxy_banners > 0 {
+        format!("proxy_class_banners_filtered({})", counts.proxy_banners)
+    } else {
+        return (false, None);
+    };
+    (true, Some(reason))
 }
 
 /// Aggregated diagnostics, warnings, telemetry, and fallback recommendations for `InspectOutput`.
@@ -336,18 +299,15 @@ pub(crate) fn collect_inspect_diagnostics(
     );
     let (needs_oda_fallback, oda_fallback_reason) = resolve_oda_fallback(
         &solid_3d,
-        unrendered_ole,
         unresolved_tianzheng,
-        unresolved_unknown,
-        accum.unextracted_proxy_count,
+        UnresolvedCounts::new(unrendered_ole, unresolved_unknown, accum),
     );
     let xref_status = fidelity_ext::collect_xref_status_rs(ctx.doc, input.path);
 
-    let missing_shx_fonts = collect_missing_shx_fonts(
+    // The same rule as the `missing_shx_fonts(N)` reason of `render`.
+    let missing_shx_fonts = crate::shx_font::find_missing_render_shx_fonts_with_registry(
         ctx.doc,
         &ctx.decode_ctx.shx_registry,
-        &accum.referenced_styles,
-        &accum.entity_types,
     );
     let calibrated_scale = compute_calibrated_scale_from_dims(&accum.dims);
     let raw_unit_mismatch = detect_unit_mismatch_from_texts(
@@ -485,14 +445,14 @@ pub(crate) fn collect_inspect_diagnostics(
             accum.unextracted_proxy_count
         ));
     }
-    if accum.proxy_banners_filtered > 0 {
+    if accum.proxy_banners_filtered.total > 0 {
         accum.warning_counts.insert(
             "proxy_class_banners_filtered".to_string(),
-            accum.proxy_banners_filtered,
+            accum.proxy_banners_filtered.total,
         );
         degraded_reasons.push(format!(
             "proxy_class_banners_filtered({})",
-            accum.proxy_banners_filtered
+            accum.proxy_banners_filtered.total
         ));
     }
     if accum.unexploded_acis_count > 0 {

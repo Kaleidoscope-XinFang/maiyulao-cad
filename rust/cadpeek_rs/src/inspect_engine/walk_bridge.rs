@@ -7,9 +7,8 @@ use cad_kernel::expander::{
     WalkHooks, WalkOptions, WalkOutcome, WalkXClip, XClipQuery,
 };
 use cad_kernel::transform::Mat4;
-use std::collections::HashSet;
 
-use super::context::{DocViewContext, EntityRow, ExtractionAccum, Rotation2D};
+use super::context::{DocViewContext, EntityRow, ExtractionAccum, ProxyBanners, Rotation2D};
 use super::entity_extract::{
     extract_attrib_entity, extract_block_const_attdef, extract_block_proxy_or_tarch,
     extract_mtext_entity, extract_multileader_text, extract_text_entity, extract_tolerance_text,
@@ -157,6 +156,13 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
         *self.accum.entity_types.entry(dt.to_string()).or_insert(0) += 1;
         *self.accum.layers_counts.entry(ly.to_string()).or_insert(0) += 1;
         *self.accum.aci_counts.entry(aci).or_insert(0) += 1;
+        let layer = cad_kernel::layer_table::get_ascii_ci(&self.ctx.layer_states, ly);
+        let linetype = crate::scene_ir::effective_linetype(self.ctx.doc, e.common(), layer);
+        *self
+            .accum
+            .linetype_counts
+            .entry(linetype.to_string())
+            .or_insert(0) += 1;
 
         if let Some(eb) = annotated_entity_bbox(
             self.ctx.doc,
@@ -289,7 +295,6 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
             depth: visit.depth,
         };
         let mut target = TextExtractTarget {
-            referenced_styles: &mut self.accum.referenced_styles,
             texts: &mut self.accum.texts,
             proxy_banners_filtered: &mut self.accum.proxy_banners_filtered,
         };
@@ -324,7 +329,6 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
         match e {
             EntityType::Text(t) => {
                 let mut target = TextExtractTarget {
-                    referenced_styles: &mut self.accum.referenced_styles,
                     texts: &mut self.accum.texts,
                     proxy_banners_filtered: &mut self.accum.proxy_banners_filtered,
                 };
@@ -332,7 +336,6 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
             }
             EntityType::MText(m) => {
                 let mut target = TextExtractTarget {
-                    referenced_styles: &mut self.accum.referenced_styles,
                     texts: &mut self.accum.texts,
                     proxy_banners_filtered: &mut self.accum.proxy_banners_filtered,
                 };
@@ -340,33 +343,22 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
             }
             EntityType::AttributeEntity(att) if !is_top_level => {
                 let mut target = TextExtractTarget {
-                    referenced_styles: &mut self.accum.referenced_styles,
                     texts: &mut self.accum.texts,
                     proxy_banners_filtered: &mut self.accum.proxy_banners_filtered,
                 };
                 extract_attrib_entity(self.ctx, att, meta, &placement, &mut target);
             }
-            EntityType::AttributeDefinition(attdef) => {
-                if is_top_level {
-                    // Uninstantiated top-level ATTDEF templates are NOT physical drawing text;
-                    // keep font style tracking only (still queryable via `query --type ATTDEF`).
-                    if !attdef.flags.invisible {
-                        self.accum
-                            .referenced_styles
-                            .insert(attdef.text_style.to_ascii_lowercase());
-                    }
-                } else {
-                    let mut target = TextExtractTarget {
-                        referenced_styles: &mut self.accum.referenced_styles,
-                        texts: &mut self.accum.texts,
-                        proxy_banners_filtered: &mut self.accum.proxy_banners_filtered,
-                    };
-                    extract_block_const_attdef(self.ctx, attdef, meta, &placement, &mut target);
-                }
+            // Uninstantiated top-level ATTDEF templates are NOT physical drawing text
+            // (still queryable via `query --type ATTDEF`).
+            EntityType::AttributeDefinition(attdef) if !is_top_level => {
+                let mut target = TextExtractTarget {
+                    texts: &mut self.accum.texts,
+                    proxy_banners_filtered: &mut self.accum.proxy_banners_filtered,
+                };
+                extract_block_const_attdef(self.ctx, attdef, meta, &placement, &mut target);
             }
             EntityType::MultiLeader(ml) => {
                 let mut target = TextExtractTarget {
-                    referenced_styles: &mut self.accum.referenced_styles,
                     texts: &mut self.accum.texts,
                     proxy_banners_filtered: &mut self.accum.proxy_banners_filtered,
                 };
@@ -374,7 +366,6 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
             }
             EntityType::Tolerance(tol) => {
                 let mut target = TextExtractTarget {
-                    referenced_styles: &mut self.accum.referenced_styles,
                     texts: &mut self.accum.texts,
                     proxy_banners_filtered: &mut self.accum.proxy_banners_filtered,
                 };
@@ -460,7 +451,6 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
                     );
                 } else {
                     let mut target = TextExtractTarget {
-                        referenced_styles: &mut self.accum.referenced_styles,
                         texts: &mut self.accum.texts,
                         proxy_banners_filtered: &mut self.accum.proxy_banners_filtered,
                     };
@@ -476,8 +466,7 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
 
 /// Output accumulator collected by [`walk_paper_summary`] for one PaperSpace layout.
 pub(crate) struct PaperSummaryAccum {
-    pub styles: HashSet<String>,
-    pub banners_filtered: usize,
+    pub banners_filtered: ProxyBanners,
     pub texts: Vec<TextItem>,
     pub dims: Vec<DimItem>,
     pub native_tables: Vec<NativeTableItem>,
@@ -487,8 +476,7 @@ pub(crate) struct PaperSummaryAccum {
 impl PaperSummaryAccum {
     pub(crate) fn new() -> Self {
         Self {
-            styles: HashSet::new(),
-            banners_filtered: 0,
+            banners_filtered: ProxyBanners::default(),
             texts: Vec::new(),
             dims: Vec::new(),
             native_tables: Vec::new(),
@@ -560,7 +548,6 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
             depth: visit.depth,
         };
         let mut target = TextExtractTarget {
-            referenced_styles: &mut self.ps.styles,
             texts: &mut self.ps.texts,
             proxy_banners_filtered: &mut self.ps.banners_filtered,
         };
@@ -595,7 +582,6 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
         match e {
             EntityType::Text(t) => {
                 let mut target = TextExtractTarget {
-                    referenced_styles: &mut self.ps.styles,
                     texts: &mut self.ps.texts,
                     proxy_banners_filtered: &mut self.ps.banners_filtered,
                 };
@@ -603,7 +589,6 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
             }
             EntityType::MText(m) => {
                 let mut target = TextExtractTarget {
-                    referenced_styles: &mut self.ps.styles,
                     texts: &mut self.ps.texts,
                     proxy_banners_filtered: &mut self.ps.banners_filtered,
                 };
@@ -627,7 +612,6 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
             }
             EntityType::AttributeEntity(att) if !is_top => {
                 let mut target = TextExtractTarget {
-                    referenced_styles: &mut self.ps.styles,
                     texts: &mut self.ps.texts,
                     proxy_banners_filtered: &mut self.ps.banners_filtered,
                 };
@@ -635,7 +619,6 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
             }
             EntityType::AttributeDefinition(attdef) if !is_top => {
                 let mut target = TextExtractTarget {
-                    referenced_styles: &mut self.ps.styles,
                     texts: &mut self.ps.texts,
                     proxy_banners_filtered: &mut self.ps.banners_filtered,
                 };
@@ -643,7 +626,6 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
             }
             EntityType::MultiLeader(ml) if !is_top => {
                 let mut target = TextExtractTarget {
-                    referenced_styles: &mut self.ps.styles,
                     texts: &mut self.ps.texts,
                     proxy_banners_filtered: &mut self.ps.banners_filtered,
                 };
@@ -651,7 +633,6 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
             }
             EntityType::Tolerance(tol) if !is_top => {
                 let mut target = TextExtractTarget {
-                    referenced_styles: &mut self.ps.styles,
                     texts: &mut self.ps.texts,
                     proxy_banners_filtered: &mut self.ps.banners_filtered,
                 };
@@ -681,7 +662,6 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
             }
             EntityType::Unknown(_) | EntityType::Extended(_) if !is_top => {
                 let mut target = TextExtractTarget {
-                    referenced_styles: &mut self.ps.styles,
                     texts: &mut self.ps.texts,
                     proxy_banners_filtered: &mut self.ps.banners_filtered,
                 };

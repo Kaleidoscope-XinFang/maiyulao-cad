@@ -477,14 +477,12 @@ fn collect_paper_layouts_summary(
             blk_visit_budget,
             accum,
         )?;
-        let ps_styles = ps.styles;
         let ps_banners_filtered = ps.banners_filtered;
         let ps_texts = ps.texts;
         let ps_native_tables = ps.native_tables;
         let ps_boxes = ps.boxes;
         if hybrid {
-            accum.referenced_styles.extend(ps_styles);
-            accum.proxy_banners_filtered += ps_banners_filtered;
+            accum.proxy_banners_filtered.add(ps_banners_filtered);
         }
         if ps_texts.is_empty() && ps_native_tables.is_empty() {
             continue;
@@ -774,6 +772,7 @@ fn inspect_with_rows_inner(
         entity_types: accum.entity_types,
         layers_counts: accum.layers_counts,
         aci_counts: accum.aci_counts,
+        linetype_counts: accum.linetype_counts,
         texts: lossless_texts,
         text_rows: sem.text_rows,
         vertical_labels: sem.vertical_labels,
@@ -1562,8 +1561,8 @@ mod tests {
     use acadrust::tables::TextStyle;
     use std::collections::BTreeMap;
     use diagnostics::{
-        build_other_layout_hints, collect_missing_shx_fonts, compute_3d_solid_dominance,
-        resolve_oda_fallback, Solid3DDominance,
+        build_other_layout_hints, compute_3d_solid_dominance, resolve_oda_fallback,
+        Solid3DDominance, UnresolvedCounts,
     };
 
     #[test]
@@ -1661,13 +1660,21 @@ mod tests {
             dominant: false,
             reason: None,
         };
-        assert_eq!(resolve_oda_fallback(&non_dom, 0, false, 0, 0), (false, None));
+        let none = UnresolvedCounts::default();
+        assert_eq!(resolve_oda_fallback(&non_dom, false, none), (false, None));
+        let banners = UnresolvedCounts { proxy_banners: 4, ..none };
         assert_eq!(
-            resolve_oda_fallback(&non_dom, 0, false, 0, 3),
+            resolve_oda_fallback(&non_dom, false, banners),
+            (true, Some("proxy_class_banners_filtered(4)".to_string()))
+        );
+        let proxies = UnresolvedCounts { unextracted_proxy: 3, ..banners };
+        assert_eq!(
+            resolve_oda_fallback(&non_dom, false, proxies),
             (true, Some("unextracted_proxy_entities(3)".to_string()))
         );
+        let all = UnresolvedCounts { unrendered_ole: 2, unknown_entities: 5, ..proxies };
         assert_eq!(
-            resolve_oda_fallback(&non_dom, 2, true, 5, 3),
+            resolve_oda_fallback(&non_dom, true, all),
             (true, Some("ole2frame_unrendered(2)".to_string()))
         );
 
@@ -1678,37 +1685,12 @@ mod tests {
             reason: Some("3d_solid_dominant(10/12)".to_string()),
         };
         assert_eq!(
-            resolve_oda_fallback(&dom, 2, true, 5, 3),
+            resolve_oda_fallback(&dom, true, all),
             (true, Some("3d_solid_dominant(10/12)".to_string()))
         );
 
-        let mut doc = CadDocument::new();
-        let mut st = TextStyle::new("S1");
-        st.font_file = "fonts/custom_missing_alpha.shx".to_string();
-        st.big_font_file = "C:\\cad\\custom_missing_big.shx".to_string();
-        let _ = doc.text_styles.add(st);
-        let mut ttf = TextStyle::new("S2");
-        ttf.font_file = "arial.ttf".to_string();
-        let _ = doc.text_styles.add(ttf);
-
+        let doc = CadDocument::new();
         let ctx = DocViewContext::new(&doc, None);
-        let mut refs = HashSet::new();
-        refs.insert("s1".to_string());
-        refs.insert("s2".to_string());
-        let missing = collect_missing_shx_fonts(
-            &doc,
-            &ctx.decode_ctx.shx_registry,
-            &refs,
-            &BTreeMap::new(),
-        );
-        assert_eq!(
-            missing,
-            vec![
-                "custom_missing_alpha.shx".to_string(),
-                "custom_missing_big.shx".to_string()
-            ]
-        );
-
         let mut has_3d = BTreeMap::new();
         has_3d.insert("3DSOLID".to_string(), 6);
         let dom_calc = compute_3d_solid_dominance(
