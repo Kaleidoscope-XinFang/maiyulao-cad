@@ -5,7 +5,7 @@
 
 use super::{
     associative::Similarity,
-    batch::{handle, hex, Batch},
+    batch::{hex, Batch},
     path::{Path, EPS},
     schema::Point,
     transforms::Change,
@@ -223,7 +223,7 @@ pub(super) fn apply(
     let mut seen = HashSet::new();
     let mut moved = Vec::new();
     for raw_h in &req.handles {
-        let h = handle(raw_h).map_err(CadError::invalid_args)?;
+        let h = batch.reference(raw_h).map_err(CadError::invalid_args)?;
         if h.is_null() || !seen.insert(h) {
             return Err(CadError::invalid_args("null or repeated handle in stretch"));
         }
