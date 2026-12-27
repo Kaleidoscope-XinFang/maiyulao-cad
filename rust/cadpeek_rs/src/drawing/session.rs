@@ -16,9 +16,11 @@ use super::{
     schema::{Block, Item, LayerSpec, LineTypeSpec, Shape, Sheet, Style, TextStyleSpec},
     settings,
 };
+use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, Color, EntityType, Handle, Layer};
 use cad_scene_ir::decode_ctx::DocDecodeCtx;
 use cad_scene_ir::geometry_core::{dimension_bounds_2d, leaf_entity_bbox_mat4};
+use cad_scene_ir::scene_ir::{build_xclip_index, ActiveClip, XClipIndex, XClipPoly};
 use cad_scene_ir::transform::Mat4;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -88,6 +90,10 @@ struct ExtentsCtx<'a> {
     zero_hidden: bool,
     /// Block extents by lowercase name, one map for each value of `zero_hidden`.
     memo: [HashMap<String, BlockExtent>; 2],
+    /// XCLIP boundaries by insert; empty unless only visible geometry counts.
+    clip_index: XClipIndex,
+    /// Boundaries of the clipped inserts being walked, in the coordinates of the walk.
+    clips: Vec<ActiveClip>,
 }
 
 impl<'a> ExtentsCtx<'a> {
@@ -96,6 +102,8 @@ impl<'a> ExtentsCtx<'a> {
         decode: &'a DocDecodeCtx,
         layer_states: Option<&'a HashMap<String, cad_kernel::expander::LayerState>>,
     ) -> Self {
+        let clipped = layer_states.is_some()
+            && doc.objects.values().any(|o| matches!(o, ObjectType::SpatialFilter(_)));
         Self {
             doc,
             decode,
@@ -103,6 +111,16 @@ impl<'a> ExtentsCtx<'a> {
             stack: Vec::new(),
             zero_hidden: false,
             memo: Default::default(),
+            clip_index: if clipped { build_xclip_index(doc) } else { XClipIndex::default() },
+            clips: Vec::new(),
+        }
+    }
+
+    /// Add the boundary of an insert whose block is placed by `world`.
+    fn push_clip(&mut self, clip: Option<&XClipPoly>, world: &Mat4) {
+        if let Some(clip) = clip {
+            let ring = clip.placed(|x, y| world.apply_xy(x, y));
+            self.clips.push(ActiveClip::new(ring, clip.inverted));
         }
     }
 }
@@ -128,18 +146,23 @@ fn merge_block_extent(dst: &mut BlockExtent, src: BlockExtent, world: &Mat4) {
     dst.any_entity |= src.any_entity;
     dst.any_non_point |= src.any_non_point;
     dst.has_dimension |= src.has_dimension;
-    let Some([x0, y0, x1, y1]) = src.bbox else {
-        return;
-    };
-    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| world.apply_xy(x, y));
-    let mut b = (corners[0].0, corners[0].1, corners[0].0, corners[0].1);
-    for (x, y) in &corners[1..] {
-        b.0 = b.0.min(*x);
-        b.1 = b.1.min(*y);
-        b.2 = b.2.max(*x);
-        b.3 = b.3.max(*y);
+    if let Some(bbox) = src.bbox {
+        let [x0, y0, x1, y1] = placed_box(bbox, world);
+        union_bbox(&mut dst.bbox, (x0, y0, x1, y1));
     }
-    union_bbox(&mut dst.bbox, b);
+}
+
+/// The box around `bbox` after it is placed by `world`.
+fn placed_box([x0, y0, x1, y1]: [f64; 4], world: &Mat4) -> [f64; 4] {
+    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| world.apply_xy(x, y));
+    let mut b = [corners[0].0, corners[0].1, corners[0].0, corners[0].1];
+    for (x, y) in &corners[1..] {
+        b[0] = b[0].min(*x);
+        b[1] = b[1].min(*y);
+        b[2] = b[2].max(*x);
+        b[3] = b[3].max(*y);
+    }
+    b
 }
 
 fn get_or_compute_block_extent(
@@ -154,7 +177,10 @@ fn get_or_compute_block_extent(
     }
     let mut local = BlockExtent::default();
     ctx.stack.push(b_low.to_owned());
+    // The extent is shared by every insert of the block, so no outer boundary applies to it.
+    let outer_clips = std::mem::take(&mut ctx.clips);
     let res = walk_extents_recursive(&br.entity_handles, &Mat4::IDENTITY, ctx, &mut local, depth + 1);
+    ctx.clips = outer_clips;
     ctx.stack.pop();
     res?;
     if ctx.memo[variant].len() < EXTENTS_MAX_MEMO_ENTRIES {
@@ -189,6 +215,8 @@ fn expand_insert_extents(
     let cell_count = usize::from(rows).saturating_mul(usize::from(cols));
     let sample_m = world.child_insert_matrix(ins, br.base_point, 0, 0, None);
     let b_low = ins.block_name.to_ascii_lowercase();
+    let clip = ctx.clip_index.get(ins).cloned();
+    let outer_clips = ctx.clips.len();
     if !sample_m.projects_z() {
         let local = get_or_compute_block_extent(br, &b_low, ctx, depth)?;
         if depth.saturating_add(1).saturating_add(local.max_subdepth) > cad_kernel::MAX_BLOCK_DEPTH {
@@ -204,7 +232,14 @@ fn expand_insert_extents(
         let axis_aligned = (sample_m.0[1] == 0.0 && sample_m.0[4] == 0.0)
             || (sample_m.0[0] == 0.0 && sample_m.0[5] == 0.0);
         let mut merge_cell = |matrix: &Mat4| -> Result<(), crate::CadError> {
-            if local.has_dimension && !axis_aligned {
+            ctx.clips.truncate(outer_clips);
+            ctx.push_clip(clip.as_ref(), matrix);
+            let cut = match local.bbox.map(|b| placed_box(b, matrix)) {
+                Some(b) if !ctx.clips.iter().all(|c| c.passes_box(b)) => return Ok(()),
+                Some(b) => !ctx.clips.iter().all(|c| c.contains_box(b)),
+                None => false,
+            };
+            if cut || (local.has_dimension && !axis_aligned) {
                 let mut projected = BlockExtent::default();
                 ctx.stack.push(b_low.clone());
                 let res = walk_extents_recursive(&br.entity_handles, matrix, ctx, &mut projected, depth + 1);
@@ -216,17 +251,20 @@ fn expand_insert_extents(
             }
             Ok(())
         };
-        if cell_count == 1 {
-            merge_cell(&sample_m)?;
+        // The outermost cells bound a grid, unless an outer boundary cuts some of them away.
+        let res = if cell_count == 1 {
+            merge_cell(&sample_m)
         } else {
-            let (cells, _) = cad_kernel::expand_insert_corner_cells_se3(
-                ins, br.base_point, None, EXTENTS_GRID_LIMIT,
-            );
-            for cell in cells {
-                merge_cell(&world.mul(&cell.mat4))?;
-            }
-        }
-        return Ok(());
+            let expand = if outer_clips == 0 {
+                cad_kernel::expand_insert_corner_cells_se3
+            } else {
+                cad_kernel::expand_insert_cells_se3
+            };
+            let (cells, _) = expand(ins, br.base_point, None, EXTENTS_GRID_LIMIT);
+            cells.iter().try_for_each(|cell| merge_cell(&world.mul(&cell.mat4)))
+        };
+        ctx.clips.truncate(outer_clips);
+        return Ok(res?);
     }
     ctx.stack.push(b_low);
     let res = (|| -> Result<(), String> {
@@ -236,11 +274,14 @@ fn expand_insert_extents(
                     return Err(format!("extents walk exceeded {EXTENTS_MAX_EXPANDED} expanded entities"));
                 }
                 let child_m = world.child_insert_matrix(ins, br.base_point, r, c, None);
+                ctx.clips.truncate(outer_clips);
+                ctx.push_clip(clip.as_ref(), &child_m);
                 walk_extents_recursive(&br.entity_handles, &child_m, ctx, acc, depth + 1)?;
             }
         }
         Ok(())
     })();
+    ctx.clips.truncate(outer_clips);
     ctx.stack.pop();
     res
 }
@@ -255,6 +296,23 @@ fn leaf_extent(
     match ent {
         EntityType::Dimension(d) => dimension_bounds_2d(doc, ent, d, |x, y| world.apply_xy(x, y)),
         _ => leaf_entity_bbox_mat4(ent, world, is_identity, decode),
+    }
+}
+
+/// The part of a leaf's extent inside every active clip, cut the way inspect cuts it.
+fn clipped_leaf_extent(
+    ent: &EntityType,
+    world: &Mat4,
+    is_identity: bool,
+    ctx: &ExtentsCtx<'_>,
+) -> Option<(f64, f64, f64, f64)> {
+    let bounds = leaf_extent(ctx.doc, ent, world, is_identity, ctx.decode)?;
+    match ent {
+        EntityType::Line(l) if !ctx.clips.is_empty() => {
+            let [p0, p1] = [l.start, l.end].map(|p| world.apply_xyz_xy(p.x, p.y, p.z));
+            ActiveClip::clip_segments_bbox(&ctx.clips, p0, p1)
+        }
+        _ => ctx.clips.iter().try_fold(bounds, |b, clip| clip.clamp_box(b)),
     }
 }
 
@@ -288,7 +346,7 @@ fn visit_extent_entity(
         acc.any_non_point = true;
     }
     acc.has_dimension |= matches!(ent, EntityType::Dimension(_));
-    if let Some(b) = leaf_extent(ctx.doc, ent, world, is_identity, ctx.decode) {
+    if let Some(b) = clipped_leaf_extent(ent, world, is_identity, ctx) {
         union_bbox(&mut acc.bbox, b);
     }
     Ok(())
@@ -1303,5 +1361,58 @@ mod tests {
         // 110 * 40,000 = 4.4M stays refused.
         let err = dense_minsert_extents(110).unwrap_err();
         assert!(err.contains("extents walk exceeded"), "unexpected err: {err}");
+    }
+
+    /// Visible extents of block TOP inserted at (100, 0). TOP holds a row of three inserts of
+    /// SITE, 50 apart. The first insert found in `clipped` gets the boundary.
+    fn clipped_extents(clipped: &str, [x0, y0, x1, y1]: [f64; 4], inverted: bool) -> [f64; 4] {
+        let mut b = NativeDrawingBuilder::new(&Map::new()).unwrap();
+        b.define_block(&json!({"name": "SITE", "entities": [
+            {"type": "line", "from": [0.0, 0.0], "to": [10.0, 40.0]},
+            {"type": "line", "from": [0.0, -37398000.0], "to": [10.0, -37398000.0]},
+            {"type": "circle", "center": [2.0, 2.0], "radius": 4.0}
+        ]}))
+        .unwrap();
+        b.define_block(&json!({"name": "TOP", "entities": [
+            {"type": "insert", "block": "SITE", "at": [0.0, 0.0]}
+        ]}))
+        .unwrap();
+        b.push_chunk(vec![json!({"type": "insert", "block": "TOP", "at": [100.0, 0.0]})]).unwrap();
+        let mut doc = b.doc;
+        let first = |doc: &CadDocument, block: &str| {
+            doc.block_records.get(block).unwrap().entity_handles[0]
+        };
+        let row = first(&doc, "TOP");
+        if let Some(EntityType::Insert(ins)) = doc.get_entity_mut(row) {
+            (ins.column_count, ins.column_spacing) = (3, 50.0);
+        }
+        let insert = first(&doc, clipped);
+        let ring = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        crate::scene_ir::add_xclip_to_insert(
+            &mut doc,
+            insert,
+            ring.map(|[x, y]| acadrust::types::Vector2::new(x, y)).to_vec(),
+            inverted,
+        );
+        let states = cad_kernel::expander::build_layer_states(&doc);
+        let model = doc.block_records.get("*Model_Space").unwrap();
+        let top: Vec<_> = model.entity_handles.iter().filter_map(|h| doc.get_entity(*h)).collect();
+        fast_visible_layout_extents(&doc, &top, &states).unwrap()
+    }
+
+    #[test]
+    fn visible_extents_stop_at_the_xclip_boundary_373() {
+        let near = [0.0, 0.0, 8.0, 20.0];
+        // Each cell of the row carries its own boundary, which cuts the line and the circle.
+        assert_eq!(clipped_extents("TOP", near, false), [100.0, 0.0, 206.0, 20.0]);
+        // The boundary of an outer insert applies to the blocks in it.
+        assert_eq!(clipped_extents("*Model_Space", near, false), [100.0, 0.0, 106.0, 20.0]);
+        // Only the middle cell of the row is left, whole.
+        let middle = [40.0, -10.0, 80.0, 50.0];
+        assert_eq!(clipped_extents("*Model_Space", middle, false), [148.0, -2.0, 160.0, 40.0]);
+        // An inverted boundary hides what is inside it.
+        let far = [-10.0, -37398010.0, 200.0, -37397990.0];
+        assert_eq!(clipped_extents("*Model_Space", far, true), [98.0, -2.0, 210.0, 40.0]);
+        assert_eq!(clipped_extents("TOP", far, true), [98.0, -2.0, 210.0, 40.0]);
     }
 }
