@@ -1129,75 +1129,48 @@ class Drawing {
       if (o.gradient) ent.gradient = o.gradient;
       return self._applyCommon(ent, o);
     }
-    if (boundary && typeof boundary === "object" && !Array.isArray(boundary)) {
-      if (Array.isArray(boundary.refs)) {
-        const refs = boundary.refs.map(toRefKey);
-        if (refs.length === 0) {
-          throw new CoachError("COACH_INVALID_HATCH", "hatch.refs must contain at least one closed entity ref");
-        }
-        const ent = { type: "hatch", refs: refs, associative: o.associative !== false };
-        const hrefs = boundary.holeRefs || boundary.hole_refs || o.holeRefs || o.hole_refs;
-        if (Array.isArray(hrefs)) ent.hole_refs = hrefs.map(toRefKey);
-        this._pushEntity(applyStyle(ent));
-        return this;
-      }
-      if (typeof boundary.id === "string" && boundary.id.length > 0 && !Array.isArray(boundary.points) && !Array.isArray(boundary.edges) && !Array.isArray(boundary.exterior)) {
-        if (o.associative === false) {
-          throw new CoachError("COACH_INVALID_HATCH", "EntityRef hatch boundary requires associative !== false");
-        }
-        const ent = { type: "hatch", refs: [boundary.id], associative: true };
-        const hrefs = o.holeRefs || o.hole_refs;
-        if (Array.isArray(hrefs)) ent.hole_refs = hrefs.map(toRefKey);
-        this._pushEntity(applyStyle(ent));
-        return this;
-      }
-      if (Array.isArray(boundary.polygons)) {
-        for (let i = 0; i < boundary.polygons.length; i++) {
-          const poly = boundary.polygons[i];
-          this._pushEntity(applyStyle({
-            type: "hatch",
-            points: poly.exterior,
-            holes: Array.isArray(poly.holes) ? poly.holes : [],
-          }));
-        }
-        return this;
-      }
-      if (Array.isArray(boundary.exterior)) {
-        const holes = Array.isArray(boundary.holes) ? boundary.holes : [];
-        const extra = Array.isArray(o.holes) ? o.holes : [];
-        this._pushEntity(applyStyle({
-          type: "hatch",
-          points: boundary.exterior,
-          holes: holes.concat(extra),
-        }));
-        return this;
-      }
-      if (Array.isArray(boundary.edges)) {
-        const ent = { type: "hatch", edges: boundary.edges };
-        const he = boundary.hole_edges || o.hole_edges || o.holeEdges;
-        if (Array.isArray(he)) ent.hole_edges = he;
-        this._pushEntity(applyStyle(ent));
-        return this;
-      }
-      if (Array.isArray(boundary.points)) {
-        const ent = { type: "hatch", points: boundary.points };
-        if (Array.isArray(boundary.bulges)) ent.bulges = boundary.bulges;
-        const holes = boundary.holes || o.holes;
-        if (Array.isArray(holes)) ent.holes = holes;
-        const hb = boundary.hole_bulges || o.hole_bulges || o.holeBulges;
-        if (Array.isArray(hb)) ent.hole_bulges = hb;
-        this._pushEntity(applyStyle(ent));
-        return this;
-      }
+    if (Array.isArray(boundary)) boundary = { points: boundary };
+    if (!boundary || typeof boundary !== "object") {
+      throw new CoachError("COACH_INVALID_HATCH", "Expected a ring, Path, polygon, edges, or entity refs");
     }
-    if (!Array.isArray(boundary) || boundary.length < 2) {
+    const refs = Array.isArray(boundary.refs) ? boundary.refs : null;
+    const byId = !refs && typeof boundary.id === "string" && boundary.id.length > 0 &&
+      !boundary.points && !boundary.edges && !boundary.exterior && !boundary.polygons;
+    const holeRefs = __hatchLoops(boundary, o, "hole_refs", "holeRefs");
+    if (refs || byId) {
+      if (refs && refs.length === 0) {
+        throw new CoachError("COACH_INVALID_HATCH", "hatch.refs must contain at least one closed entity ref");
+      }
+      if (byId && o.associative === false) {
+        throw new CoachError("COACH_INVALID_HATCH", "EntityRef hatch boundary requires associative !== false");
+      }
+      if (__hasGeometricHoles(boundary, o)) {
+        throw new CoachError("COACH_INVALID_HATCH", "An entity reference boundary requires holeRefs");
+      }
+      const ent = { type: "hatch", refs: refs ? refs.map(toRefKey) : [boundary.id], associative: o.associative !== false };
+      if (holeRefs.length) ent.hole_refs = holeRefs.map(toRefKey);
+      this._pushEntity(applyStyle(ent));
+      return this;
+    }
+    if (holeRefs.length) {
+      throw new CoachError("COACH_INVALID_HATCH", "holeRefs requires an entity reference boundary");
+    }
+    if (Array.isArray(boundary.polygons)) {
+      // A global hole has no unambiguous owner after a Boolean split.
+      if (__hasGeometricHoles(boundary, {}) ||
+          (boundary.polygons.length !== 1 && __hasGeometricHoles({}, o))) {
+        throw new CoachError("COACH_INVALID_HATCH", "Assign holes to their individual polygons before hatching");
+      }
+      // Validate all loops before staging the first polygon.
+      const fills = boundary.polygons.map(poly => __hatchGeometry(poly, o));
+      for (const fill of fills) this._pushEntity(applyStyle(fill));
+      return this;
+    }
+    if (!Array.isArray(boundary.edges) && !Array.isArray(boundary.exterior) &&
+        !(Array.isArray(boundary.points) && boundary.points.length >= 2)) {
       throw new CoachError("COACH_INVALID_HATCH", "hatch requires a point ring, { points, bulges? }, { edges }, or booleanPolygons result");
     }
-    const ent = { type: "hatch", points: boundary };
-    if (Array.isArray(o.bulges)) ent.bulges = o.bulges;
-    if (Array.isArray(o.holes)) ent.holes = o.holes;
-    if (Array.isArray(o.hole_bulges || o.holeBulges)) ent.hole_bulges = o.hole_bulges || o.holeBulges;
-    this._pushEntity(applyStyle(ent));
+    this._pushEntity(applyStyle(__hatchGeometry(boundary, o)));
     return this;
   }
 
@@ -2826,6 +2799,77 @@ class Path {
     if (!bp.closed && n > 0) out.push(bp.points[n - 1]);
     return out;
   }
+}
+
+// The writer accepts either all point rings or all edge loops. When a Path
+// and a point ring are combined, keep curves by converting only the rings.
+function __hatchRingEdges(ring, bulges) {
+  if (!Array.isArray(ring) || ring.length < 2 ||
+      (bulges !== undefined && (!Array.isArray(bulges) || bulges.length !== ring.length))) {
+    throw new CoachError("COACH_INVALID_HATCH", "Expected a hatch ring with one optional bulge per vertex");
+  }
+  const path = new Path(ring[0]);
+  for (let i = 0; i < ring.length; i++) {
+    const from = ring[i];
+    const to = ring[(i + 1) % ring.length];
+    if (!Array.isArray(from) || !Array.isArray(to)) {
+      throw new CoachError("COACH_INVALID_HATCH", "Hatch rings require coordinate pairs");
+    }
+    // A repeated closing vertex must not produce a zero-length line.
+    if (from[0] === to[0] && from[1] === to[1]) continue;
+    if (bulges === undefined) path.lineTo(to);
+    else path.bulgeTo(to, bulges[i]);
+  }
+  const edges = path.toEdges().edges;
+  if (edges.length < 2 || (edges.length === 2 && edges.every(e => e.type === "line"))) {
+    throw new CoachError("COACH_INVALID_HATCH", "A straight hatch ring needs at least three vertices");
+  }
+  return edges;
+}
+
+function __hatchLoops(boundary, opts, key, alias) {
+  let loops = [];
+  for (const source of [boundary, opts]) {
+    if (alias && source[key] !== undefined && source[alias] !== undefined) {
+      throw new CoachError("COACH_INVALID_HATCH", "Supply only one of " + key + " and " + alias);
+    }
+    const value = alias && source[key] === undefined ? source[alias] : source[key];
+    if (value === undefined) continue;
+    if (!Array.isArray(value)) throw new CoachError("COACH_INVALID_HATCH", key + " must be an array");
+    loops = loops.concat(value);
+  }
+  return loops;
+}
+
+function __hasGeometricHoles(boundary, opts) {
+  return __hatchLoops(boundary, opts, "holes").length > 0 ||
+    __hatchLoops(boundary, opts, "hole_edges", "holeEdges").length > 0 ||
+    __hatchLoops(boundary, opts, "hole_bulges", "holeBulges").length > 0;
+}
+
+function __hatchGeometry(boundary, opts) {
+  const points = boundary.points || boundary.exterior;
+  const bulges = boundary.bulges || opts.bulges;
+  const holes = __hatchLoops(boundary, opts, "holes");
+  const holeBulges = __hatchLoops(boundary, opts, "hole_bulges", "holeBulges");
+  const holeEdges = __hatchLoops(boundary, opts, "hole_edges", "holeEdges");
+  if (holeBulges.length > 0 && holeBulges.length !== holes.length) {
+    throw new CoachError("COACH_INVALID_HATCH", "hole_bulges length must match holes length");
+  }
+  if (!boundary.edges && !holeEdges.length) {
+    const ent = { type: "hatch", points: points };
+    if (bulges !== undefined) ent.bulges = bulges;
+    if (holes.length) ent.holes = holes;
+    if (holeBulges.length) ent.hole_bulges = holeBulges;
+    return ent;
+  }
+  const edges = boundary.edges || __hatchRingEdges(points, bulges);
+  for (let i = 0; i < holes.length; i++) {
+    holeEdges.push(__hatchRingEdges(holes[i], holeBulges[i]));
+  }
+  const ent = { type: "hatch", edges: edges };
+  if (holeEdges.length) ent.hole_edges = holeEdges;
+  return ent;
 }
 
 function __isPath(v) {
