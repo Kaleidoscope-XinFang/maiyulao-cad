@@ -14,6 +14,9 @@ use acadrust::{
 use serde_json::{json, Value};
 use std::path::Path;
 
+#[path = "support/bounded_cli.rs"]
+mod bounded_cli;
+
 fn temp_ws() -> tempfile::TempDir {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     std::fs::create_dir(tmp.path().join(".git")).expect("create .git boundary");
@@ -278,6 +281,117 @@ fn query_honours_include_hidden_from_open() {
             "default_open": 1,
         })
     );
+}
+
+#[test]
+fn all_layout_queries_include_hidden_rows_and_entirely_hidden_sheets_on_request() {
+    let ws = bounded_cli::hermetic_tempdir();
+    let mut doc = CadDocument::new();
+    let mut frozen = Layer::new("FROZEN");
+    frozen.flags.frozen = true;
+    doc.layers.add(frozen).unwrap();
+    let mut off = Layer::new("OFF");
+    off.flags.off = true;
+    doc.layers.add(off).unwrap();
+    doc.add_entity(text("VISIBLE", 0., 100., 0., "0")).unwrap();
+    doc.add_entity(text("FROZEN NOTE", 10., 50., 0., "FROZEN"))
+        .unwrap();
+    // There is no visible entity on this sheet to trigger a normal layout walk.
+    doc.add_entity_to_layout(text("PAPER NOTE", 100., 10., 0., "OFF"), "Layout1")
+        .unwrap();
+    let mut invisible = text("NEVER", 100., 20., 0., "0");
+    invisible.common_mut().invisible = true;
+    doc.add_entity_to_layout(invisible, "Layout1").unwrap();
+    write_dxf(&doc, ws.path(), "sheets.dxf");
+
+    let got = eval(
+        ws.path(),
+        r#"
+        const path = "sheets.dxf";
+        const opts = { layout: "all", type: "TEXT", limit: 0 };
+        const doc = cad.open(path, { include_hidden: true });
+        const rows = q => q.entities.map(e => [e.layout, e.text, !!e.layer_hidden, !!e.layer_frozen]);
+        const page = doc.query({ ...opts, offset: 1, limit: 1 });
+        return {
+            visible: rows(cad.query(path, opts)),
+            overridden: rows(doc.query({ ...opts, include_hidden: false })),
+            all: rows(doc.query(opts)),
+            explicit: rows(cad.query(path, { ...opts, include_hidden_layers: true })),
+            page: [page.total, page.next_offset, rows(page)],
+            next: rows(doc.query({ ...opts, offset: page.next_offset })),
+            bounds: rows(doc.query({ ...opts, bbox: [90, 0, 150, 30] })),
+        };
+        "#,
+    );
+    let visible = json!(["Model", "VISIBLE", false, false]);
+    let frozen = json!(["Model", "FROZEN NOTE", true, true]);
+    let paper = json!(["Layout1", "PAPER NOTE", true, false]);
+    assert_eq!(got["visible"], json!([visible]));
+    assert_eq!(got["overridden"], got["visible"]);
+    assert_eq!(got["all"], json!([visible, frozen, paper]));
+    assert_eq!(got["explicit"], got["all"]);
+    assert_eq!(got["page"], json!([3, 2, [frozen]]));
+    assert_eq!(got["next"], json!([paper]));
+    assert_eq!(got["bounds"], got["next"]);
+
+    let path = ws.path().join("sheets.dxf");
+    let cli = bounded_cli::run_json(
+        &[
+            "query",
+            bounded_cli::path_str(&path),
+            "--layout",
+            "all",
+            "--type",
+            "TEXT",
+            "--include-hidden",
+            "--json",
+        ],
+        ws.path(),
+        "hidden-sheets",
+    );
+    assert_eq!(cli["total"], 3);
+    assert_eq!(cli["layout_count"], 2);
+    assert_eq!(cli["entities"][2]["layout"], "Layout1");
+    assert_eq!(cli["entities"][2]["text"], "PAPER NOTE");
+    assert_eq!(cli["entities"][2]["layer_hidden"], true);
+}
+
+#[test]
+fn all_layout_queries_honour_hidden_layers_for_block_instances() {
+    use acadrust::{entities::Insert, tables::BlockRecord};
+
+    let ws = temp_ws();
+    let mut doc = CadDocument::new();
+    let mut frozen = Layer::new("FROZEN");
+    frozen.flags.frozen = true;
+    doc.layers.add(frozen).unwrap();
+    let mut block = BlockRecord::new("TAG");
+    block.handle = doc.allocate_handle();
+    block.block_entity_handle = doc.allocate_handle();
+    block.block_end_handle = doc.allocate_handle();
+    let mut label = text("LABEL", 0., 0., 0., "0");
+    label.common_mut().owner_handle = block.handle;
+    doc.block_records.add(block).unwrap();
+    doc.add_entity(label).unwrap();
+    for (layer, x) in [("0", 10.), ("FROZEN", 50.)] {
+        let mut insert = Insert::new("TAG", Vector3::new(x, 0., 0.));
+        insert.common.layer = layer.to_owned();
+        doc.add_entity(EntityType::Insert(insert)).unwrap();
+    }
+    write_dxf(&doc, ws.path(), "blocks.dxf");
+    let got = eval(
+        ws.path(),
+        r#"
+        const doc = cad.open("blocks.dxf");
+        const opts = { layout: "all", instances: true, block: "TAG" };
+        return [
+            doc.query(opts).total,
+            doc.query({ ...opts, include_hidden: true }).total,
+            doc.query({ ...opts, include_hidden_layers: true, layer: "FROZEN" }).total,
+        ];
+        "#,
+    );
+    assert_eq!(got, json!([1, 2, 1]));
 }
 
 #[test]

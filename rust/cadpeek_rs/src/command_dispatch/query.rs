@@ -7,7 +7,7 @@ use crate::elicitation_eval::ContextEnvelope;
 use crate::error_classify::CadError;
 use crate::response_envelope::{BlockInstancesPageBody, QueryPageBody, ResponseEnvelope, TypedAgentEnvelope};
 use crate::scene_ir::{query_layouts_paged_typed, InstanceRow, QueryExecOpts, QueryPage};
-use crate::{list_target_layouts_for_all_file, load_cad_doc_cached};
+use crate::{geometry_core::list_target_layouts_with_hidden, load_cad_doc_cached};
 use serde::Serialize;
 use serde_json::Value;
 use std::path::Path;
@@ -35,7 +35,14 @@ pub fn query_all_layouts(
     opts: &QueryExecOpts<'_>,
     bounds: impl FnMut(&str) -> Result<Option<[f64; 4]>, CadError>,
 ) -> Result<(usize, Value), CadError> {
-    let names = list_target_layouts_for_all_file(file)?;
+    let names = {
+        let cached = load_cad_doc_cached(file)?;
+        list_target_layouts_with_hidden(
+            &cached.doc,
+            cached.layer_states(),
+            opts.filter.include_hidden_layers,
+        )
+    };
     let typed = query_layouts_paged_typed(file, &names, opts, bounds)?;
     let val = serde_json::to_value(typed)
         .map_err(|e| CadError::runtime(format!("Failed serializing multi-layout query: {e}")))?;

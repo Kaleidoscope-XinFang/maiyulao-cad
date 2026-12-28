@@ -1267,25 +1267,6 @@ pub(super) fn call_query_in_process(
     .validate()?;
     // Reject incompatible query scopes before opening the path as a drawing.
     crate::verify_request_snapshot_version(Path::new(path), expected_snapshot)?;
-    if layout.eq_ignore_ascii_case("all") && !count_only && group_by.is_none() {
-        let layout_names = crate::list_target_layouts_for_all_file(path)?;
-        return crate::scene_ir::query_layouts_paged(
-            path,
-            &layout_names,
-            auto_rotate,
-            &layers,
-            if instances { &[] } else { &etypes },
-            block,
-            text.map(|p| (p, regex)),
-            instances,
-            include_points,
-            include_occluded,
-            offset,
-            limit,
-            |_| Ok(bbox),
-        );
-    }
-
     let filter = crate::scene_ir::SceneQueryFilter {
         bbox,
         layers: &layers,
@@ -1309,13 +1290,22 @@ pub(super) fn call_query_in_process(
         .map_err(|e| e.to_string())?;
         return serde_json::to_value(out).map_err(|e| e.to_string());
     }
+    let cursor = crate::scene_ir::PageCursor::new(offset, limit);
+    if layout.eq_ignore_ascii_case("all") {
+        let opts = crate::scene_ir::QueryExecOpts {
+            auto_rotate,
+            filter,
+            cursor,
+            include_points,
+            include_raw_text: false,
+            instances,
+        };
+        let (_, page) =
+            crate::command_dispatch::query::query_all_layouts(path, &opts, |_| Ok(bbox))?;
+        return Ok(page);
+    }
     let page = crate::scene_ir::QueryPage::load_with_opts(
-        path,
-        layout,
-        auto_rotate,
-        &filter,
-        crate::scene_ir::PageCursor::new(offset, limit),
-        instances,
+        path, layout, auto_rotate, &filter, cursor, instances,
     )?
     .with_properties(path, layout, include_properties)?;
     if instances {
