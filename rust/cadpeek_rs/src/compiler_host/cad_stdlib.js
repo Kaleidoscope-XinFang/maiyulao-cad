@@ -2124,7 +2124,23 @@ class EditTransaction {
   }
 
   commit(outPath, opts) {
+    // A misspelled dry_run or strict option must fail before any file is written.
+    const flags = ["strict", "strict_lossless", "allow_lossy", "dry_run", "include_entities", "include_changes"];
+    const limits = ["max_operations", "max_entities", "max_geometry_budget"];
+    __checkKeys("commit", opts, flags.concat(limits));
     const o = opts || {};
+    for (let i = 0; i < flags.length; i++) {
+      const key = flags[i];
+      if (o[key] !== undefined && typeof o[key] !== "boolean") {
+        throw new CoachError("COACH_INVALID_OPTIONS", "commit." + key + " must be a boolean");
+      }
+    }
+    for (let i = 0; i < limits.length; i++) {
+      const key = limits[i];
+      if (o[key] !== undefined && (!Number.isInteger(o[key]) || o[key] <= 0)) {
+        throw new CoachError("COACH_INVALID_OPTIONS", "commit." + key + " must be a positive integer");
+      }
+    }
     const tx = {
       snapshot_version: this._snapshotVersion,
       operations: this._ops,
