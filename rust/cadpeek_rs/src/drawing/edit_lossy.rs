@@ -1025,6 +1025,10 @@ struct SourceChecks {
 }
 
 impl EditExtendedReq {
+    fn parse(spec: &Value) -> Result<Self, CadError> {
+        Self::deserialize(spec).map_err(|e| CadError::invalid_args(format!("edit: {e}")))
+    }
+
     fn is_allow_lossy(&self) -> bool {
         !self.strict && self.allow_lossy.unwrap_or(true)
     }
@@ -1233,20 +1237,16 @@ pub(crate) fn edit_extended_cli_compat(
     out: &str,
     strict_flag: bool,
 ) -> Result<Value, CadError> {
-    let mut req = spec.clone();
-    let obj = req
-        .as_object_mut()
+    let obj = spec
+        .as_object()
         .ok_or_else(|| CadError::invalid_args("edit: spec must be a JSON object"))?;
-    if strict_flag {
-        obj.insert("strict".to_owned(), json!(true));
-    }
-    obj.entry("include_entities".to_owned())
-        .or_insert(json!(true));
-    obj.entry("include_changes".to_owned())
-        .or_insert(json!(true));
-    obj.entry("include_impact".to_owned())
-        .or_insert(json!(true));
-    edit_extended_with_cached(file, &req, out, &ProtectSpec::default(), None)
+    // Let serde validate both spellings before applying the CLI override.
+    let mut req = EditExtendedReq::parse(spec)?;
+    req.strict |= strict_flag;
+    req.include_entities |= !obj.contains_key("include_entities");
+    req.include_changes |= !obj.contains_key("include_changes");
+    req.include_impact |= !obj.contains_key("include_impact");
+    execute_extended_edit(file, req, out, &ProtectSpec::default(), None)
 }
 
 fn prepare_source(
@@ -1293,9 +1293,17 @@ pub(crate) fn edit_extended_with_cached(
     protect: &ProtectSpec,
     preloaded: Option<(std::sync::Arc<crate::doc_loader::CachedCadDoc>, crate::cache_version::FileVersion)>,
 ) -> Result<Value, CadError> {
+    execute_extended_edit(file, EditExtendedReq::parse(spec)?, out, protect, preloaded)
+}
+
+fn execute_extended_edit(
+    file: &str,
+    mut req: EditExtendedReq,
+    out: &str,
+    protect: &ProtectSpec,
+    preloaded: Option<(std::sync::Arc<crate::doc_loader::CachedCadDoc>, crate::cache_version::FileVersion)>,
+) -> Result<Value, CadError> {
     let t_edit = std::time::Instant::now();
-    let mut req: EditExtendedReq = EditExtendedReq::deserialize(spec)
-        .map_err(|e| CadError::invalid_args(format!("edit: {e}")))?;
     let allow_lossy = req.is_allow_lossy();
     let (_, ent_cap, geom_budget) = validate_request(&req)?;
     let (target, format) = validate_edit_paths(file, out)?;
@@ -1956,6 +1964,67 @@ mod tests {
         }
         acadrust::DwgWriter::write_to_file(path, &doc).unwrap();
         lines[0]
+    }
+
+    #[test]
+    fn cli_strict_flag_validates_aliases_before_applying_overrides() {
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("base.dxf");
+        let out = td.path().join("copy.dxf");
+        let line = json!({"type":"line","from":[0,0],"to":[10,0]});
+        let created = crate::drawing::create(
+            &json!({"units":"mm","entities":[line]}),
+            &src.to_string_lossy(),
+        ).unwrap();
+        let run = |mut spec: Value, flag| {
+            spec["snapshot_version"] = created["snapshot_version"].clone();
+            spec["operations"] = json!([{"op":"add","type":"circle","center":[0,0],"radius":5}]);
+            spec["dry_run"] = json!(true);
+            spec["include_changes"] = json!(false);
+            edit_extended_cli_compat(&src.to_string_lossy(), &spec, &out.to_string_lossy(), flag)
+        };
+        for (options, flag) in [
+            (json!({}), true),
+            (json!({"strict":true}), true),
+            (json!({"strict_lossless":true}), false),
+            (json!({"strict_lossless":true}), true),
+        ] {
+            let res = run(options, flag).unwrap();
+            assert_eq!(res["readback_verified"], true);
+            assert_eq!(res["published"], false);
+            assert_eq!(res["entities"].as_array().unwrap().len(), 1);
+            assert!(res.get("changes").is_none());
+        }
+        for invalid in [
+            json!({"strict":"yes"}),
+            json!({"strict_lossless":null}),
+            json!({"strict":false,"strict_lossless":true}),
+        ] {
+            assert!(run(invalid, true).is_err());
+        }
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn cli_strict_flag_overrides_an_explicit_false_for_destructive_fallback() {
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("assoc.dwg");
+        let out = td.path().join("copy.dwg");
+        let line = write_assoc_hatch_source(&src);
+        let req = json!({
+            "snapshot_version": crate::scene_ir::drawing_snapshot_version(&src).unwrap(),
+            "operations": [{"op":"delete","etype":"LINE","handle_hex":format!("{:X}", line.value())}],
+            "strict_lossless": false,
+            "allow_lossy": true,
+            "dry_run": true
+        });
+        let run = |flag| {
+            edit_extended_cli_compat(&src.to_string_lossy(), &req, &out.to_string_lossy(), flag)
+        };
+        assert_eq!(run(false).unwrap()["degraded"], true);
+        let refusal = run(true).unwrap_err().to_string();
+        assert!(!refusal.contains("duplicate field"), "{refusal}");
+        assert!(!out.exists());
     }
 
     #[test]
