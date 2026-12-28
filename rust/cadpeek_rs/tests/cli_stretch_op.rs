@@ -143,3 +143,36 @@ fn stretch_single_arc_end_preserves_height_and_refuses_empty_or_zero_len() {
         json!({"op":"stretch","handles":[format!("{:X}", line_h.value())],"box":[[40,90],[60,110]],"delta":[-50,0]}),
     ).is_err());
 }
+
+#[test]
+fn stretch_resolves_previous_ids_and_rejects_unresolved_or_repeated_refs() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("by_id.dwg");
+    let mut spec = json!({
+        "units": "mm",
+        "operations": [
+            {"op":"add","id":"wall","type":"line","from":[0,0],"to":[100,0]},
+            {"op":"stretch","refs":["wall"],"box":[[90,-1],[110,1]],"delta":[25,0]}
+        ]
+    });
+    for (refs, expected) in [
+        (json!(["missing"]), "unknown or forward reference"),
+        (json!(["wall", "wall"]), "repeated handle"),
+    ] {
+        spec["operations"][1]["refs"] = refs;
+        let err = _rust_core::drawing::create(&spec, out.to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+        assert!(!out.exists());
+    }
+
+    spec["operations"][1]["refs"] = json!(["wall"]);
+    create_dwg(&out, spec);
+    let doc = DwgReader::from_file(&out).unwrap().read().unwrap();
+    let mut entities = doc.entities();
+    let Some(EntityType::Line(line)) = entities.next() else {
+        panic!("missing line");
+    };
+    assert!(entities.next().is_none());
+    assert!(close(line.start.x, 0.0) && close(line.start.y, 0.0));
+    assert!(close(line.end.x, 125.0) && close(line.end.y, 0.0));
+}
