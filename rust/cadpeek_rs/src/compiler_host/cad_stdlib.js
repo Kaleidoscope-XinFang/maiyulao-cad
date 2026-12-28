@@ -2856,7 +2856,9 @@ class EditHistory {
       this._lastStatus = st;
       return Object.assign({}, st, { edit: res });
     } catch (err) {
-      if (!committed || prep.stage_file) {
+      // Only the successful commit above establishes ownership of the stage.
+      // A callback or another writer may have occupied the path in the meantime.
+      if (committed && prep.stage_file) {
         try {
           __native.historyOp("abortStep", this.path, this._baseOpts({ stageFile: prep.stage_file }));
         } catch (_ignore) {}

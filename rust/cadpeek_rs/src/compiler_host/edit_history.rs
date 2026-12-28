@@ -177,8 +177,24 @@ fn rev_filename(rev: usize, ext: &str) -> String {
     format!("rev_{rev:04}.{ext}")
 }
 
+// A custom journal directory can contain unrelated drawings and subdirectories.
+// Never follow links at reserved names or treat a directory as a journal file.
+fn journal_file_exists(path: &Path) -> Result<bool, CadError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(CadError::invalid_args(format!(
+            "Expected a regular history file at '{}'", path.display()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(CadError::runtime(format!(
+            "Failed checking history file '{}': {e}", path.display()
+        ))),
+    }
+}
+
 fn read_manifest_bounded(journal_dir: &Path) -> Result<HistoryManifest, HistoryOpError> {
     let mp = manifest_path(journal_dir);
+    journal_file_exists(&mp)?;
     let f = File::open(&mp).map_err(|e| {
         HistoryOpError::new(
             "COACH_HISTORY_NOT_FOUND",
@@ -198,8 +214,16 @@ fn read_manifest_bounded(journal_dir: &Path) -> Result<HistoryManifest, HistoryO
     let manifest: HistoryManifest = serde_json::from_slice(&data)
         .map_err(|e| CadError::invalid_args(format!("Invalid history manifest JSON: {e}")))?;
     if manifest.format_version != 1
+        || !matches!(manifest.ext.as_str(), "dwg" | "dxf")
         || manifest.entries.is_empty()
+        || manifest.entries.len() > MAX_HISTORY_REVISIONS
         || manifest.cursor >= manifest.entries.len()
+        || manifest.entries.iter().enumerate().any(|(rev, entry)| {
+            entry.rev != rev
+                || entry.file != rev_filename(rev, &manifest.ext)
+                || entry.sha256.len() != 64
+                || !entry.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        })
     {
         return Err(CadError::invalid_args("Corrupt history manifest cursor or entries").into());
     }
@@ -263,6 +287,76 @@ fn status_json(manifest: &HistoryManifest) -> Value {
     })
 }
 
+fn verified_checkpoint(
+    dir: &Path,
+    ext: &str,
+    entry: &HistoryEntry,
+) -> Result<PathBuf, HistoryOpError> {
+    let path = dir.join(rev_filename(entry.rev, ext));
+    journal_file_exists(&path)?;
+    let (sha, bytes) = sha256_and_size_bounded(&path, MAX_HISTORY_DRAWING_BYTES)?;
+    if sha != entry.sha256 || bytes != entry.bytes {
+        return Err(HistoryOpError::new(
+            "COACH_HISTORY_DRIFT",
+            CadError::runtime(format!("Checkpoint '{}' failed SHA-256 integrity check", entry.file)),
+        ));
+    }
+    Ok(path)
+}
+
+// Validate the entire suffix before replacing even the first checkpoint.
+// A reset starts at zero. A branch starts immediately after the cursor.
+fn replaced_checkpoints(
+    call: &HistoryCall<'_>,
+    old: Option<&HistoryManifest>,
+    first: usize,
+    destination: &Path,
+) -> Result<Vec<PathBuf>, HistoryOpError> {
+    let mut stale = Vec::new();
+    let mut owned = false;
+    if let Some(manifest) = old {
+        let target = call.target_path.canonicalize()
+            .map_err(|e| CadError::runtime(format!("Failed resolving working drawing: {e}")))?;
+        for entry in manifest.entries.iter().skip(first) {
+            let path = verified_checkpoint(call.journal_dir, &manifest.ext, entry)?;
+            if path.canonicalize().map_err(|e| CadError::runtime(e.to_string()))? == target {
+                return Err(CadError::invalid_args("Working drawing is itself a history checkpoint").into());
+            }
+            if path == destination {
+                owned = true;
+            } else {
+                stale.push(path);
+            }
+        }
+    }
+    if !owned && journal_file_exists(destination)? {
+        return Err(CadError::invalid_args(format!(
+            "Refusing to overwrite untracked history file '{}'", destination.display()
+        )).into());
+    }
+    Ok(stale)
+}
+
+fn publish_history(
+    journal_dir: &Path,
+    manifest: &HistoryManifest,
+    stale: Vec<PathBuf>,
+) -> Result<Value, HistoryOpError> {
+    write_manifest_atomic(journal_dir, manifest)?;
+    let mut status = status_json(manifest);
+    // A cleanup failure must not report an already published edit as uncommitted.
+    let mut warnings = Vec::new();
+    for path in stale {
+        if let Err(e) = fs::remove_file(&path) {
+            warnings.push(format!("Failed removing old checkpoint '{}': {e}", path.display()));
+        }
+    }
+    if !warnings.is_empty() {
+        status["cleanup_warnings"] = json!(warnings);
+    }
+    Ok(status)
+}
+
 fn init_history(call: &HistoryCall<'_>) -> Result<Value, HistoryOpError> {
     let ext = validate_drawing_ext(call.target_path)?;
     let reset = call
@@ -271,7 +365,7 @@ fn init_history(call: &HistoryCall<'_>) -> Result<Value, HistoryOpError> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mp = manifest_path(call.journal_dir);
-    if mp.exists() {
+    let old = if journal_file_exists(&mp)? {
         if !reset {
             return Err(HistoryOpError::new(
                 "COACH_HISTORY_EXISTS",
@@ -281,13 +375,14 @@ fn init_history(call: &HistoryCall<'_>) -> Result<Value, HistoryOpError> {
                 )),
             ));
         }
-        fs::remove_dir_all(call.journal_dir).map_err(|e| {
-            CadError::runtime(format!("Failed resetting history journal: {e}"))
-        })?;
-    }
+        Some(read_manifest_bounded(call.journal_dir)?)
+    } else {
+        None
+    };
     let snap_ver = crate::cache_version::FileVersion::read(call.target_path, None)?.token();
     let rev0_name = rev_filename(0, &ext);
     let rev0_path = call.journal_dir.join(&rev0_name);
+    let stale = replaced_checkpoints(call, old.as_ref(), 0, &rev0_path)?;
     let (sha256, bytes) =
         atomic_copy_file(call.target_path, &rev0_path, MAX_HISTORY_DRAWING_BYTES)?;
     let label = call
@@ -310,8 +405,7 @@ fn init_history(call: &HistoryCall<'_>) -> Result<Value, HistoryOpError> {
             snapshot_version: snap_ver,
         }],
     };
-    write_manifest_atomic(call.journal_dir, &manifest)?;
-    Ok(status_json(&manifest))
+    publish_history(call.journal_dir, &manifest, stale)
 }
 
 fn prepare_step(call: &HistoryCall<'_>) -> Result<Value, HistoryOpError> {
@@ -326,8 +420,10 @@ fn prepare_step(call: &HistoryCall<'_>) -> Result<Value, HistoryOpError> {
     }
     let stage_name = format!("stage_{next_rev:04}.{}", manifest.ext);
     let stage_file = call.journal_dir.join(&stage_name);
-    if stage_file.exists() {
-        let _ = fs::remove_file(&stage_file);
+    if journal_file_exists(&stage_file)? {
+        return Err(CadError::invalid_args(format!(
+            "Refusing to overwrite existing history stage '{}'", stage_file.display()
+        )).into());
     }
     Ok(json!({
         "ok": true,
@@ -357,13 +453,10 @@ fn finalize_step(call: &HistoryCall<'_>) -> Result<Value, HistoryOpError> {
         CadError::invalid_args("finalizeStep requires stagePath")
     })?;
     let next_rev = manifest.cursor + 1;
-    for stale in manifest.entries.iter().skip(next_rev) {
-        let _ = fs::remove_file(call.journal_dir.join(&stale.file));
-    }
-    manifest.entries.truncate(next_rev);
-
     let rev_name = rev_filename(next_rev, &manifest.ext);
     let rev_path = call.journal_dir.join(&rev_name);
+    let stale = replaced_checkpoints(call, Some(&manifest), next_rev, &rev_path)?;
+    manifest.entries.truncate(next_rev);
     let (sha256, bytes) = atomic_copy_file(stage_path, &rev_path, MAX_HISTORY_DRAWING_BYTES)?;
     let _ = fs::remove_file(stage_path);
     let (target_sha, _) = atomic_copy_file(&rev_path, call.target_path, MAX_HISTORY_DRAWING_BYTES)?;
@@ -387,8 +480,7 @@ fn finalize_step(call: &HistoryCall<'_>) -> Result<Value, HistoryOpError> {
         snapshot_version: snap_ver,
     });
     manifest.cursor = next_rev;
-    write_manifest_atomic(call.journal_dir, &manifest)?;
-    Ok(status_json(&manifest))
+    publish_history(call.journal_dir, &manifest, stale)
 }
 
 fn switch_cursor(call: &HistoryCall<'_>, delta: isize) -> Result<Value, HistoryOpError> {
@@ -411,18 +503,7 @@ fn switch_cursor(call: &HistoryCall<'_>, delta: isize) -> Result<Value, HistoryO
         }
         manifest.cursor + 1
     };
-    let dest_entry = manifest.entries[new_cursor].clone();
-    let rev_path = call.journal_dir.join(&dest_entry.file);
-    let (rev_sha, _) = sha256_and_size_bounded(&rev_path, MAX_HISTORY_DRAWING_BYTES)?;
-    if rev_sha != dest_entry.sha256 {
-        return Err(HistoryOpError::new(
-            "COACH_HISTORY_DRIFT",
-            CadError::runtime(format!(
-                "Checkpoint '{}' failed SHA-256 integrity check",
-                dest_entry.file
-            )),
-        ));
-    }
+    let rev_path = verified_checkpoint(call.journal_dir, &manifest.ext, &manifest.entries[new_cursor])?;
     atomic_copy_file(&rev_path, call.target_path, MAX_HISTORY_DRAWING_BYTES)?;
     let snap_ver = crate::cache_version::FileVersion::read(call.target_path, None)?.token();
     manifest.entries[new_cursor].snapshot_version = snap_ver;
