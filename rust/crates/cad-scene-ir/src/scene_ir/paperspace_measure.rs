@@ -875,10 +875,10 @@ pub fn paperspace_measure_with_opts(
     )?;
     let model_unit_mismatch = crate::detect_unit_mismatch_from_texts(
         model_units.insunits_code,
-        model_scene.entities.iter().filter_map(|e| e.text.as_deref()),
+        model_scene.unit_note_texts(include_occluded),
     );
     let model_unit_vote = crate::detect_declared_unit_vote_from_texts(
-        model_scene.entities.iter().filter_map(|e| e.text.as_deref()),
+        model_scene.unit_note_texts(include_occluded),
         false,
     );
     let model_scene_evidence = crate::scale_consensus::SceneScaleEvidence::extract(

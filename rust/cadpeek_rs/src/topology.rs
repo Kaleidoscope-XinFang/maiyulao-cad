@@ -1133,15 +1133,10 @@ pub(crate) fn audit_doc_filtered_with_source(
 
     let raw_unit_mismatch = crate::detect_unit_mismatch_from_texts(
         doc.header.insertion_units,
-        scene
-            .entities
-            .iter()
-            .filter(|e| !e.occluded_by_wipeout)
-            .filter_map(|e| e.text.as_deref())
-            .filter(|s| !s.is_empty()),
+        scene.unit_note_texts(false),
     );
     let declared_unit_vote = crate::detect_declared_unit_vote_from_texts(
-        scene.entities.iter().filter_map(|e| e.text.as_deref()),
+        scene.unit_note_texts(false),
         bbox_filter.is_some(),
     );
     let header_to_m = unit_to_m2.map(|u| u.sqrt());

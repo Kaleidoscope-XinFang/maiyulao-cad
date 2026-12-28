@@ -141,3 +141,69 @@ fn measure_lengths_distinguishes_display_units_from_physical_units() {
         }
     }
 }
+
+#[test]
+fn a_masked_unit_note_cannot_rescale_model_or_viewport_areas() {
+    let tmp = hermetic_tempdir();
+    let mut spec = json!({
+        "units": "m",
+        "entities": [
+            {"type":"rect", "from":[0,0], "to":[10,10]},
+            {"type":"dimension", "axis":"x", "from":[0,0], "to":[10,0], "offset":-2},
+            {"type":"dimension", "axis":"x", "from":[0,0], "to":[8,0], "offset":-4},
+            {"type":"dimension", "axis":"x", "from":[0,0], "to":[6,0], "offset":-6},
+            {"type":"text", "at":[20,20], "height":1, "value":"ALL DIMENSIONS ARE IN MM"}
+        ],
+        "layouts": [{
+            "name":"Sheet", "paper_mm":[210,148],
+            "viewports":[{"center":[105,74], "size":[110,110], "view_center":[5,5], "view_height":16}]
+        }]
+    });
+    let run = |verb: &str, path: &Path, flags: &[&str]| {
+        let args = [&[verb, path_str(path), "--json"][..], flags].concat();
+        parse_json(verb, &cli_stdout(&args, tmp.path()))
+    };
+
+    // An ordinary, visible global note must still be considered, even outside the viewport.
+    let visible = tmp.path().join("visible.dxf");
+    _rust_core::drawing::create(&spec, path_str(&visible)).unwrap();
+    let visible_report = run("measure", &visible, &[]);
+    assert_eq!(visible_report["scale_source"], "note");
+    assert_eq!(visible_report["total_net_area_m2"], 0.0001);
+
+    // Mask only the old note. The square and its three calibration dimensions stay visible.
+    spec["entities"].as_array_mut().unwrap().push(json!({
+        "type":"wipeout", "points":[[15,15],[200,15],[200,30],[15,30]]
+    }));
+    let masked = tmp.path().join("masked.dxf");
+    _rust_core::drawing::create(&spec, path_str(&masked)).unwrap();
+    for (flags, source, meters, area) in [
+        (&[][..], "insunits", 1.0, 100.0),
+        (&["--include-occluded"][..], "note", 0.001, 0.0001),
+    ] {
+        let lengths = run(
+            "measure",
+            &masked,
+            &[&["--only", "lengths"][..], flags].concat(),
+        );
+        assert_eq!(lengths["meters_per_scaled_unit"], meters, "{lengths}");
+        let full = run("measure", &masked, flags);
+        let loops = run("measure", &masked, &[&["--loops"][..], flags].concat());
+        let sheet = run(
+            "measure",
+            &masked,
+            &[&["--layout", "Sheet"][..], flags].concat(),
+        );
+        for report in [&full, &loops, &sheet["model_visible_union"]] {
+            assert_eq!(report["total_net_area"], 100.0, "{report}");
+            assert_eq!(report["scale_source"], source, "{report}");
+            assert_eq!(report["total_net_area_m2"], area, "{report}");
+        }
+        assert_eq!(loops["loops"][0]["area_m2"], area);
+    }
+    let audit = run("audit", &masked, &["--layout", "Model"]);
+    assert_eq!(audit["top_loops"][0]["area_m2"], 100.0, "{audit}");
+    let manual = run("measure", &masked, &["--include-occluded", "--unit", "m"]);
+    assert_eq!(manual["scale_source"], "explicit_override");
+    assert_eq!(manual["total_net_area_m2"], 100.0);
+}
