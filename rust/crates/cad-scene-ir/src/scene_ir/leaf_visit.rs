@@ -373,11 +373,14 @@ impl<'a> BuildCtx<'a> {
 
     pub(super) fn visit_mtext(&mut self, m: &MText, leaf: LeafVisitCtx<'_>) -> Option<[f64; 4]> {
         let font = resolve_style_font(self.style_fonts, &m.style);
-        let txt = self
+        let field = self
             .decode_ctx
             .resolve_entity_field_text(self.doc, m.common.xdictionary_handle, font)
-            .filter(|s| s != "####")
-            .unwrap_or_else(|| self.decode_ctx.strip_mtext(&m.value, font));
+            .filter(|s| s != "####");
+        let value = field.as_deref().unwrap_or(&m.value);
+        let source = crate::TextSource { doc: self.doc, decode: &self.decode_ctx };
+        let bounds = crate::mtext_value_corners_2d(m, value, source, font);
+        let txt = field.unwrap_or_else(|| self.decode_ctx.strip_mtext(&m.value, font));
         if txt.is_empty() {
             return None;
         }
@@ -390,7 +393,7 @@ impl<'a> BuildCtx<'a> {
         let rot_rad = effective_text_rotation_wcs_rad(&leaf.mat, m.normal, m.rotation);
         let h = (m.height.abs() * leaf.mat.scale_est()).max(0.0);
         let _ = AttachmentPoint::MiddleCenter;
-        let bbox = crate::mtext_visual_corners_2d_with_font(m, &self.decode_ctx, font)
+        let bbox = bounds
             .and_then(|corners| {
                 let wpts: Vec<[f64; 2]> = corners
                     .into_iter()

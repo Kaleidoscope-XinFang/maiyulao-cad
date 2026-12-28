@@ -4,12 +4,12 @@ use acadrust::EntityType;
 use super::context::{DocViewContext, ExtractionAccum, ProxyBanners, Rotation2D};
 use super::norm_coord;
 use crate::dimensions_scale::{
-    estimate_cad_text_width, mtext_entity_visual_center_wcs, text_entity_visual_center_ocs,
+    estimate_cad_text_width, text_entity_visual_center_ocs,
 };
 use crate::geometry_core::{
     attrib_anchor_xy, attrib_visual_corners_2d_with_font, entity_bbox_rotated_indexed,
-    mtext_visual_corners_2d_with_font, ocs_xy, proxy_text_etype, text_visual_corners_2d_with_font,
-    visual_corners_aabb_xf, TextItem,
+    mtext_value_corners_2d, ocs_xy, proxy_text_etype, text_visual_corners_2d_with_font,
+    visual_corners_aabb_xf, TextItem, TextSource,
 };
 use crate::scene_ir::SceneMat2D;
 use crate::text_decode::text_anchor_ocs;
@@ -106,10 +106,10 @@ pub(crate) fn extract_mtext_entity(
 ) {
     let sc = placement.mat.scale_est();
     let sfont = ctx.primary_decode_font(&m.style);
-    let txt = ctx
-        .decode_ctx
-        .resolve_entity_field_text(ctx.doc, m.common.xdictionary_handle, sfont)
-        .unwrap_or_else(|| ctx.decode_ctx.strip_mtext(&m.value, sfont));
+    let field = ctx.decode_ctx.resolve_entity_field_text(ctx.doc, m.common.xdictionary_handle, sfont);
+    let source = TextSource { doc: ctx.doc, decode: &ctx.decode_ctx };
+    let corners = mtext_value_corners_2d(m, field.as_deref().unwrap_or(&m.value), source, sfont);
+    let txt = field.unwrap_or_else(|| ctx.decode_ctx.strip_mtext(&m.value, sfont));
     if txt.is_empty() {
         return;
     }
@@ -118,11 +118,13 @@ pub(crate) fn extract_mtext_entity(
         return;
     }
     let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
-    let (cox, coy) = mtext_entity_visual_center_wcs(m, &txt, &ctx.text_styles);
+    let (cox, coy) = corners.map_or((m.insertion_point.x, m.insertion_point.y), |[a, _, c, _]| {
+        (0.5 * (a.0 + c.0), 0.5 * (a.1 + c.1))
+    });
     let (cwx, cwy) = placement.mat.apply(cox, coy);
     let (rcx, rcy) = placement.rotation.rotate_xy(cwx, cwy);
     let vb = visual_corners_aabb_xf(
-        mtext_visual_corners_2d_with_font(m, &ctx.decode_ctx, sfont),
+        corners,
         placement.mat_opt(),
         placement.rotation.do_rot,
         placement.rotation.cos_a,

@@ -711,19 +711,24 @@ pub use cad_kernel::mtext::{map_unicode_subscript, map_unicode_superscript};
 pub fn build_text_style_map(doc: &CadDocument) -> HashMap<String, (f64, f64)> {
     let mut map = HashMap::with_capacity(doc.text_styles.len());
     for st in doc.text_styles.iter() {
-        let wf = if st.width_factor.is_finite() && st.width_factor > 0.1 {
-            st.width_factor
-        } else {
-            1.0
-        };
-        let fh = if st.height.is_finite() && st.height > 0.0 {
-            st.height
-        } else {
-            0.0
-        };
-        map.insert(st.name.to_ascii_lowercase(), (wf, fh));
+        map.insert(st.name.to_ascii_lowercase(), text_style_wf_h(st));
     }
     map
+}
+
+/// (width factor, fixed height) of a text style. The height is 0 when it is not fixed.
+pub fn text_style_wf_h(st: &acadrust::tables::TextStyle) -> (f64, f64) {
+    let wf = if st.width_factor.is_finite() && st.width_factor > 0.1 {
+        st.width_factor
+    } else {
+        1.0
+    };
+    let fh = if st.height.is_finite() && st.height > 0.0 {
+        st.height
+    } else {
+        0.0
+    };
+    (wf, fh)
 }
 
 /// Resolve effective (width_factor, height) inheriting from TextStyle when entity uses default/zero.
@@ -734,20 +739,32 @@ pub fn resolve_style_wf_h(
     ent_h: f64,
     default_wf: f64,
 ) -> (f64, f64) {
-    let (st_wf, st_h) = styles
-        .get(&style_name.to_ascii_lowercase())
-        .copied()
-        .unwrap_or((1.0, 0.0));
+    let style = styles.get(&style_name.to_ascii_lowercase()).copied();
+    let (wf, h) = resolve_wf_h(style, ent_wf, ent_h, default_wf);
+    if h > 0.0 {
+        return (wf, h);
+    }
+    let doc_h = styles
+        .get("__doc_textsize__")
+        .map(|&(_, dh)| dh)
+        .filter(|&dh| dh.is_finite() && dh > 1e-12);
+    (wf, doc_h.unwrap_or(0.0))
+}
+
+/// [`resolve_style_wf_h`] for a style that is already looked up with [`text_style_wf_h`].
+pub fn resolve_wf_h(
+    style: Option<(f64, f64)>,
+    ent_wf: Option<f64>,
+    ent_h: f64,
+    default_wf: f64,
+) -> (f64, f64) {
+    let (st_wf, st_h) = style.unwrap_or((1.0, 0.0));
     let h = if ent_h.is_finite() && ent_h.abs() > 1e-12 {
         ent_h.abs()
     } else if st_h.is_finite() && st_h > 1e-12 {
         st_h
     } else {
-        styles
-            .get("__doc_textsize__")
-            .map(|&(_, dh)| dh)
-            .filter(|&dh| dh.is_finite() && dh > 1e-12)
-            .unwrap_or(0.0)
+        0.0
     };
     let wf = match ent_wf {
         Some(w) if w.is_finite() && w > 0.1 => {
@@ -768,75 +785,6 @@ pub fn resolve_style_wf_h(
         }
     };
     (wf.clamp(0.30, 2.0), h)
-}
-
-/// Parse leading (pre-visible-text) MTEXT `\H` and `\W` overrides (supporting both absolute and `x` multipliers),
-/// ignoring mid-string scoped superscripts like `m\H0.7x;\S3^ ;`.
-pub fn parse_mtext_leading_hw(raw: &str, base_h: f64, base_wf: f64) -> (f64, f64) {
-    let mut h_eff = base_h;
-    let mut wf = base_wf;
-    let mut got_h = false;
-    let mut got_w = false;
-    let bytes = raw.as_bytes();
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        let b = bytes[idx];
-        if b == b'{' || b == b'}' || b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
-            idx += 1;
-            continue;
-        }
-        if b == b'\\' && idx + 1 < bytes.len() {
-            let code = bytes[idx + 1];
-            match code {
-                b'L' | b'l' | b'O' | b'o' | b'K' | b'k' | b'P' => {
-                    idx += 2;
-                    continue;
-                }
-                b'H' | b'W' | b'f' | b'F' | b'C' | b'c' | b'T' | b'Q' | b'A' | b'p' | b'N' => {
-                    if let Some(semi_rel) = raw[idx + 2..].find(';') {
-                        let tok = raw[idx + 2..idx + 2 + semi_rel].trim();
-                        if code == b'H' && !got_h {
-                            if let Some(mult_s) = tok.strip_suffix('x').or_else(|| tok.strip_suffix('X')) {
-                                if let Ok(mv) = mult_s.parse::<f64>() {
-                                    if mv > 0.15 && mv <= 60.0 {
-                                        h_eff = base_h * mv;
-                                        got_h = true;
-                                    }
-                                }
-                            } else if let Ok(hv) = tok.parse::<f64>() {
-                                let lo = if base_h > 1e-12 { base_h * 0.15 } else { 1e-12 };
-                                let hi = if base_h > 1e-12 { base_h * 60.0 } else { f64::INFINITY };
-                                if hv.is_finite() && hv > lo && hv <= hi {
-                                    h_eff = hv;
-                                    got_h = true;
-                                }
-                            }
-                        } else if code == b'W' && !got_w {
-                            if let Some(mult_s) = tok.strip_suffix('x').or_else(|| tok.strip_suffix('X')) {
-                                if let Ok(mv) = mult_s.parse::<f64>() {
-                                    if mv > 0.20 && mv <= 3.0 {
-                                        wf = (base_wf * mv).clamp(0.25, 2.0);
-                                        got_w = true;
-                                    }
-                                }
-                            } else if let Ok(wv) = tok.parse::<f64>() {
-                                if wv > 0.20 && wv <= 3.0 {
-                                    wf = wv.clamp(0.25, 2.0);
-                                    got_w = true;
-                                }
-                            }
-                        }
-                        idx += 2 + semi_rel + 1;
-                        continue;
-                    }
-                }
-                _ => break,
-            }
-        }
-        // Reached first visible character -> stop scanning for paragraph-level overrides!
-        break;
-    }
-    (h_eff, wf)
 }
 
 pub fn strip_mtext_formatting(raw: &str) -> String {

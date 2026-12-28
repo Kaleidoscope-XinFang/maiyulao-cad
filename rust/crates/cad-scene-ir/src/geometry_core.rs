@@ -1,4 +1,4 @@
-use acadrust::entities::{AttachmentPoint, Entity, TextHorizontalAlignment, TextVerticalAlignment};
+use acadrust::entities::{Entity, TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, EntityType, Handle};
 use cad_kernel::geom2d::coord_is_valid;
@@ -7,7 +7,8 @@ use serde::Serialize;
 use std::collections::HashMap;
 
 use crate::doc_loader::{entity_is_visible, load_cad_doc_cached, rot_xy};
-use crate::text_decode::{iter_objects_deterministic, parse_mtext_leading_hw};
+use crate::mtext_layout::{layout_mtext, mtext_rotation, LayoutOpts, MTEXT_DEFAULT_WIDTH};
+use crate::text_decode::{iter_objects_deterministic, resolve_wf_h, text_style_wf_h};
 use crate::{
     build_layer_states, check_block_expand, BlockExpandGuard, LayerState, MAX_BLOCK_DEPTH,
 };
@@ -696,28 +697,47 @@ pub fn text_visual_corners_2d_with_font(
     ])
 }
 
+/// What the bounds of text need from its drawing: the styles and the decoder.
+#[derive(Clone, Copy)]
+pub struct TextSource<'a> {
+    pub doc: &'a CadDocument,
+    pub decode: &'a crate::decode_ctx::DocDecodeCtx,
+}
+
 pub fn mtext_visual_corners_2d(
     m: &acadrust::entities::MText,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    source: TextSource<'_>,
 ) -> Option<[(f64, f64); 4]> {
-    mtext_visual_corners_2d_with_font(m, decode_ctx, "")
+    mtext_visual_corners_2d_with_font(m, source, "")
 }
 
 /// Non-mutating MTEXT visual corner estimator using the resolved style font name.
 pub fn mtext_visual_corners_2d_with_font(
     m: &acadrust::entities::MText,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    source: TextSource<'_>,
     font_name: &str,
 ) -> Option<[(f64, f64); 4]> {
-    if m.value.is_empty() {
+    mtext_value_corners_2d(m, &m.value, source, font_name)
+}
+
+/// Corners of `m` when it shows `value`, which differs from `m.value` for an evaluated field.
+/// Laid out by the function that also places the drawn text.
+pub fn mtext_value_corners_2d(
+    m: &acadrust::entities::MText,
+    value: &str,
+    TextSource { doc, decode: decode_ctx }: TextSource<'_>,
+    font_name: &str,
+) -> Option<[(f64, f64); 4]> {
+    if value.is_empty() {
         return None;
     }
     let mappers = cad_kernel::mtext::MTextStackMappers {
         superscript: crate::map_unicode_superscript,
         subscript: crate::map_unicode_subscript,
     };
-    let parsed = cad_kernel::mtext::parse_mtext_spans_with_mappers(
-        &m.value,
+    // Not `decode_mtext_spans`: that one counts undecodable codes, and bounds run many times.
+    let decoded = cad_kernel::mtext::parse_mtext_spans_with_mappers(
+        value,
         font_name,
         Some(decode_ctx.legacy_encoding),
         mappers,
@@ -732,56 +752,14 @@ pub fn mtext_visual_corners_2d_with_font(
             .0
         },
     );
-    let raw_lines = cad_kernel::mtext::mtext_lines_preserving_blanks(&parsed);
-    if raw_lines.is_empty() {
-        return None;
-    }
-    let base_h = m.height.abs().max(1e-12);
-    let (raw_h, eff_wf) = parse_mtext_leading_hw(&m.value, base_h, 0.85);
-    let h = raw_h.abs().max(1e-12);
-    let (align_x, align_y) = match m.attachment_point {
-        AttachmentPoint::TopLeft => (0.0, 1.0),
-        AttachmentPoint::TopCenter => (0.5, 1.0),
-        AttachmentPoint::TopRight => (1.0, 1.0),
-        AttachmentPoint::MiddleLeft => (0.0, 0.5),
-        AttachmentPoint::MiddleCenter => (0.5, 0.5),
-        AttachmentPoint::MiddleRight => (1.0, 0.5),
-        AttachmentPoint::BottomLeft => (0.0, 0.0),
-        AttachmentPoint::BottomCenter => (0.5, 0.0),
-        AttachmentPoint::BottomRight => (1.0, 0.0),
-    };
-    let clamped_wf = cad_kernel::clamp_cad_width_factor(eff_wf);
-    let max_line_w = raw_lines
-        .iter()
-        .map(|l| estimate_cad_text_width(l.trim(), h, eff_wf))
-        .fold(0.0_f64, f64::max)
-        .max(h * 0.25);
-    let (vis_w, n_lines) = if m.rectangle_width.is_finite() && m.rectangle_width > h * 0.5 {
-        let mut wrapped = 0usize;
-        for l in &raw_lines {
-            wrapped += cad_kernel::wrap_line_count(l.trim(), m.rectangle_width, |ch| {
-                cad_kernel::cad_char_em_advance(ch) * h * clamped_wf
-            });
-        }
-        (max_line_w.min(m.rectangle_width), wrapped.max(1))
-    } else {
-        (max_line_w, raw_lines.len().max(1))
-    };
-    let total_h = cad_kernel::mtext_total_height(h, n_lines, m.line_spacing_style, m.line_spacing_factor);
-    let lx0 = -align_x * vis_w;
-    let lx1 = (1.0 - align_x) * vis_w;
-    let ly0 = -align_y * total_h;
-    let ly1 = (1.0 - align_y) * total_h;
-    let cr = m.rotation.cos();
-    let sr = m.rotation.sin();
+    let style = doc.text_styles.get(&m.style).map(text_style_wf_h);
+    let (base_wf, base_h) = resolve_wf_h(style, None, m.height, MTEXT_DEFAULT_WIDTH);
+    let opts = LayoutOpts { font_advance: None, linked_column_width: None };
+    let [x0, y0, x1, y1] = layout_mtext(m, &decoded, base_h, base_wf, opts).extent?;
+    let (sr, cr) = mtext_rotation(m).sin_cos();
     // DXF spec: MTEXT insertion_point (group codes 10/20/30) is already in WCS (not OCS).
     let (ox, oy) = (m.insertion_point.x, m.insertion_point.y);
-    Some([
-        (ox + lx0 * cr - ly0 * sr, oy + lx0 * sr + ly0 * cr),
-        (ox + lx1 * cr - ly0 * sr, oy + lx1 * sr + ly0 * cr),
-        (ox + lx1 * cr - ly1 * sr, oy + lx1 * sr + ly1 * cr),
-        (ox + lx0 * cr - ly1 * sr, oy + lx0 * sr + ly1 * cr),
-    ])
+    Some([(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| (ox + x * cr - y * sr, oy + x * sr + y * cr)))
 }
 
 pub fn attrib_anchor_xy(att: &acadrust::entities::AttributeEntity) -> (f64, f64) {
@@ -1012,9 +990,9 @@ pub fn leaf_entity_bbox_mat4(
     e: &EntityType,
     world: &crate::transform::Mat4,
     is_identity_world: bool,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    source: TextSource<'_>,
 ) -> Option<(f64, f64, f64, f64)> {
-    leaf_entity_bbox_mat4_scaled(e, world, is_identity_world, decode_ctx, 1.0)
+    leaf_entity_bbox_mat4_scaled(e, world, is_identity_world, source, 1.0)
 }
 
 /// Dimension-scale-aware variant of [`leaf_entity_bbox_mat4`] for custom proxy decoding.
@@ -1022,9 +1000,10 @@ pub fn leaf_entity_bbox_mat4_scaled(
     e: &EntityType,
     world: &crate::transform::Mat4,
     is_identity_world: bool,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    source: TextSource<'_>,
     dim_scale: f64,
 ) -> Option<(f64, f64, f64, f64)> {
+    let decode_ctx = source.decode;
     if let Some(bb) = exact_insert_leaf_bbox_mat4(e, world) {
         return bb;
     }
@@ -1067,7 +1046,7 @@ pub fn leaf_entity_bbox_mat4_scaled(
         }
         EntityType::Text(t) => text_visual_corners_2d(t, decode_ctx).and_then(|pts| box_of_4(pts)),
         EntityType::MText(m) => {
-            mtext_visual_corners_2d(m, decode_ctx).and_then(|pts| box_of_4(pts))
+            mtext_visual_corners_2d(m, source).and_then(|pts| box_of_4(pts))
         }
         EntityType::AttributeEntity(att) => {
             attrib_visual_corners_2d(att, decode_ctx).and_then(|pts| box_of_4(pts))
@@ -1167,22 +1146,16 @@ pub fn leaf_entity_bbox_mat4_scaled(
 
 #[cfg(any(test, feature = "test-probes"))]
 pub fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
-    entity_raw_bbox_2d_with_ctx(e, &crate::decode_ctx::DocDecodeCtx::default_western())
+    let source = TextSource {
+        doc: &CadDocument::new(),
+        decode: &crate::decode_ctx::DocDecodeCtx::default_western(),
+    };
+    leaf_entity_bbox_mat4(e, &crate::transform::Mat4::IDENTITY, true, source)
 }
 
-pub fn entity_raw_bbox_2d_with_ctx(
-    e: &EntityType,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
-) -> Option<(f64, f64, f64, f64)> {
-    entity_raw_bbox_2d_with_ctx_scaled(e, decode_ctx, 1.0)
-}
-
-pub fn entity_raw_bbox_2d_with_ctx_scaled(
-    e: &EntityType,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
-    dim_scale: f64,
-) -> Option<(f64, f64, f64, f64)> {
-    leaf_entity_bbox_mat4_scaled(e, &crate::transform::Mat4::IDENTITY, true, decode_ctx, dim_scale)
+pub fn entity_raw_bbox_2d_in_doc(e: &EntityType, source: TextSource<'_>) -> Option<(f64, f64, f64, f64)> {
+    let dim_scale = source.doc.header.dim_scale;
+    leaf_entity_bbox_mat4_scaled(e, &crate::transform::Mat4::IDENTITY, true, source, dim_scale)
 }
 
 /// Bounds of the same definition, text and anonymous-block points used by Scene IR.
@@ -1301,7 +1274,7 @@ pub fn dimension_bbox_points_2d(
                 EntityType::MText(m) => {
                     let font = doc_style_primary_font(doc, &m.style);
                     if let Some(corners) =
-                        mtext_visual_corners_2d_with_font(m, &decode_ctx, font)
+                        mtext_visual_corners_2d_with_font(m, TextSource { doc, decode: &decode_ctx }, font)
                     {
                         for (cx, cy) in corners {
                             push_valid(cx + shift_x, cy + shift_y);
@@ -1313,7 +1286,7 @@ pub fn dimension_bbox_points_2d(
                 }
                 _ => {
                     if let Some((bx0, by0, bx1, by1)) =
-                        entity_raw_bbox_2d_with_ctx_scaled(be, &decode_ctx, doc.header.dim_scale)
+                        entity_raw_bbox_2d_in_doc(be, TextSource { doc, decode: &decode_ctx })
                     {
                         push_valid(bx0 + shift_x, by0 + shift_y);
                         push_valid(bx1 + shift_x, by1 + shift_y);
@@ -1351,7 +1324,7 @@ pub fn dimension_bbox_points_2d(
                 EntityType::MText(m) => {
                     let font = doc_style_primary_font(doc, &m.style);
                     if let Some(corners) =
-                        mtext_visual_corners_2d_with_font(&m, &decode_ctx, font)
+                        mtext_visual_corners_2d_with_font(&m, TextSource { doc, decode: &decode_ctx }, font)
                     {
                         for (cx, cy) in corners {
                             push_valid(cx, cy);
@@ -1360,7 +1333,7 @@ pub fn dimension_bbox_points_2d(
                 }
                 _ => {
                     if let Some((bx0, by0, bx1, by1)) =
-                        entity_raw_bbox_2d_with_ctx_scaled(&sub, &decode_ctx, doc.header.dim_scale)
+                        entity_raw_bbox_2d_in_doc(&sub, TextSource { doc, decode: &decode_ctx })
                     {
                         push_valid(bx0, by0);
                         push_valid(bx1, by1);
@@ -1624,7 +1597,7 @@ pub fn compute_block_bbox_rec(
                 }
                 EntityType::AttributeDefinition(_) => None,
                 EntityType::Dimension(d) => dimension_bounds_2d(doc, e, d, |x, y| (x, y)),
-                _ => entity_raw_bbox_2d_with_ctx_scaled(e, decode_ctx, doc.header.dim_scale),
+                _ => entity_raw_bbox_2d_in_doc(e, TextSource { doc, decode: decode_ctx }),
             };
             if let Some((x0, y0, x1, y1)) = bb_opt {
                 xmin = xmin.min(x0);
@@ -1792,7 +1765,7 @@ pub fn expand_insert_boxes_rec(
                 _ => {
                     let raw_bb = match be {
                         EntityType::Dimension(d) => dimension_bounds_2d(doc, be, d, |x, y| (x, y)),
-                        _ => entity_raw_bbox_2d_with_ctx_scaled(be, decode_ctx, doc.header.dim_scale),
+                        _ => entity_raw_bbox_2d_in_doc(be, TextSource { doc, decode: decode_ctx }),
                     };
                     if let Some((bx0, by0, bx1, by1)) = raw_bb {
                         let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
@@ -1913,7 +1886,8 @@ pub fn annotated_entity_bbox(
             text_visual_corners_2d_with_font(t, &ctx, doc_style_primary_font(doc, &t.style))
         }
         EntityType::MText(m) => {
-            mtext_visual_corners_2d_with_font(m, &ctx, doc_style_primary_font(doc, &m.style))
+            let source = TextSource { doc, decode: &ctx };
+            mtext_visual_corners_2d_with_font(m, source, doc_style_primary_font(doc, &m.style))
         }
         _ => {
             let (l, b, r, t) = entity_bbox_rotated_indexed(
@@ -2017,7 +1991,10 @@ pub fn entity_bbox_rotated_indexed_with_layers(
                 do_rot,
             )
         }
-        _ => leaf_entity_bbox_mat4_scaled(e, &rot_mat, !do_rot, &decode_ctx, doc.header.dim_scale),
+        _ => {
+            let source = TextSource { doc, decode: &decode_ctx };
+            leaf_entity_bbox_mat4_scaled(e, &rot_mat, !do_rot, source, doc.header.dim_scale)
+        }
     }
 }
 
@@ -2983,12 +2960,13 @@ mod leaf_bbox_tests {
     #[test]
     fn degenerate_origin_line_filtered_under_rotated_world_and_inside_insert() {
         let ctx = crate::decode_ctx::DocDecodeCtx::default_western();
+        let doc = CadDocument::new();
         let line = |a: Vector3, b: Vector3| {
             EntityType::Line(Line::from_coords(a.x, a.y, a.z, b.x, b.y, b.z))
         };
         let far = Vector3::new(500_000.0, 200_000.0, 0.0);
         let rot = crate::transform::Mat4::from_affine2d([0.8, -0.6, 0.6, 0.8, 0.0, 0.0]);
-        let rotated = |e: &EntityType| leaf_entity_bbox_mat4(e, &rot, false, &ctx);
+        let rotated = |e: &EntityType| leaf_entity_bbox_mat4(e, &rot, false, TextSource { doc: &doc, decode: &ctx });
         assert_eq!(rotated(&line(Vector3::ZERO, Vector3::ZERO)), None);
         assert!(rotated(&line(far, far)).is_some());
         assert!(rotated(&line(Vector3::ZERO, far)).is_some());
@@ -3083,7 +3061,8 @@ mod leaf_bbox_tests {
         let ln = EntityType::Line(Line::from_coords(10.0, 20.0, 0.0, 30.0, 50.0, 0.0));
         let m4 = mat.embedded();
         let ctx = crate::decode_ctx::DocDecodeCtx::default_western();
-        let bb = leaf_entity_bbox_mat4(&ln, &m4, false, &ctx).expect("line bbox");
+        let doc = CadDocument::new();
+        let bb = leaf_entity_bbox_mat4(&ln, &m4, false, TextSource { doc: &doc, decode: &ctx }).expect("line bbox");
         let (p0x, p0y) = mat.apply(10.0, 20.0);
         let (p1x, p1y) = mat.apply(30.0, 50.0);
         assert!((bb.0 - p0x.min(p1x)).abs() < 1e-12);
@@ -3164,8 +3143,10 @@ mod leaf_bbox_tests {
         let mut m = acadrust::entities::MText::new();
         m.value = "%%13216@200".to_string();
         m.height = 300.0;
-        assert!(mtext_visual_corners_2d(&m, &decode_ctx).is_some());
-        assert!(mtext_visual_corners_2d_with_font(&m, &decode_ctx, "tssdeng.shx").is_some());
+        let doc = CadDocument::new();
+        let source = TextSource { doc: &doc, decode: &decode_ctx };
+        assert!(mtext_visual_corners_2d(&m, source).is_some());
+        assert!(mtext_visual_corners_2d_with_font(&m, source, "tssdeng.shx").is_some());
         assert_eq!(decode_ctx.snapshot_telemetry().0, 0);
 
         let mut att = acadrust::entities::AttributeEntity::default();
