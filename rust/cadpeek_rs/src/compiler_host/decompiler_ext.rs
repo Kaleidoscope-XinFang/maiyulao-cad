@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::fmt::Write as _;
 
 use super::decompiler::{
-    apply_json_color, fmt_color_opt, fmt_num, js_str, quantize_for_fmt, sanitize_single_line_text,
+    fmt_num, js_str, quantize_for_fmt, sanitize_single_line_text, Appearance,
 };
 use crate::drawing::{accepts_hatch_boundary, accepts_hatch_gradient};
 
@@ -167,7 +167,7 @@ fn hatch_to_js_and_json(
     handle: &str,
     raw_layer: &str,
     safe_layer: &str,
-    color: Option<u8>,
+    appearance: Appearance,
 ) -> Option<(Value, String)> {
     let boundary = hatch_boundary(h)?;
 
@@ -222,9 +222,7 @@ fn hatch_to_js_and_json(
     if let (Some(rec), Some(boundary)) = (rec.as_object_mut(), boundary.as_object()) {
         rec.extend(boundary.clone());
     }
-    if let Some(c) = color {
-        opts["color"] = json!(c);
-    }
+    appearance.options(&mut opts);
     let line = format!("d.hatch({boundary}, {opts});");
     Some((rec, line))
 }
@@ -304,7 +302,7 @@ fn emit_ellipse(
         js_str(safe_layer),
         fmt_num(sp),
         fmt_num(ep),
-        fmt_color_opt(style.color),
+        Appearance::new(&el.common, style.color).js(),
         style.stroke
     );
     Ok((rec, line))
@@ -330,9 +328,7 @@ fn emit_spline(
             "periodic": sp.flags.periodic,
             "layer": safe_layer,
         });
-        if let Some(c) = style.color {
-            opts["color"] = json!(c);
-        }
+        Appearance::new(&sp.common, style.color).options(&mut opts);
         let mut rec = json!({
             "handle": handle,
             "type": "spline",
@@ -361,9 +357,7 @@ fn emit_spline(
             "closed": sp.flags.closed,
         });
         let mut opts = json!({ "closed": sp.flags.closed, "layer": safe_layer });
-        if let Some(c) = style.color {
-            opts["color"] = json!(c);
-        }
+        Appearance::new(&sp.common, style.color).options(&mut opts);
         return Some((rec, format!("d.splineFit({fps_js}, {});", js_opts(&opts, style.stroke))));
     }
     None
@@ -380,8 +374,8 @@ pub(super) fn try_emit_extended(
     entities_json: &mut Option<Vec<Value>>,
     code: &mut String,
 ) -> Result<bool, &'static str> {
-    let color = style.color;
-    let color_opt = fmt_color_opt(color);
+    let appearance = Appearance::new(e.common(), style.color);
+    let color_opt = appearance.js();
     let emitted: Option<(Value, String)> = match e {
         EntityType::Point(p) => {
             let pt = fmt_pt(p.location.x, p.location.y).ok_or("Point(invalid)")?;
@@ -410,7 +404,7 @@ pub(super) fn try_emit_extended(
         }
         EntityType::Ellipse(el) => Some(emit_ellipse(el, handle, raw_layer, safe_layer, style)?),
         EntityType::Spline(sp) => Some(emit_spline(sp, handle, raw_layer, safe_layer, style).ok_or("Spline(unsupported)")?),
-        EntityType::Hatch(h) => Some(hatch_to_js_and_json(h, handle, raw_layer, safe_layer, color).ok_or("Hatch(unsupported)")?),
+        EntityType::Hatch(h) => Some(hatch_to_js_and_json(h, handle, raw_layer, safe_layer, appearance).ok_or("Hatch(unsupported)")?),
         EntityType::Leader(l) => {
             if l.vertices.len() < 2 {
                 return Err("Leader(degenerate)");
@@ -485,9 +479,7 @@ pub(super) fn try_emit_extended(
                 "row_height": row_h,
                 "column_widths": widths,
             });
-            if let Some(c) = color {
-                opts["color"] = json!(c);
-            }
+            appearance.options(&mut opts);
             Some((
                 json!({
                     "handle": handle,
@@ -506,7 +498,7 @@ pub(super) fn try_emit_extended(
     let Some((mut rec, line)) = emitted else {
         return Ok(false);
     };
-    apply_json_color(&mut rec, color);
+    appearance.record(&mut rec);
     if let Some(list) = entities_json.as_mut() {
         list.push(rec);
     }
@@ -518,7 +510,7 @@ pub(super) fn decompile_angular_3pt_dim(
     da: &acadrust::entities::DimensionAngular3Pt,
     handle: &str,
     layer: &str,
-    color: Option<u8>,
+    appearance: Appearance,
     entities_json: &mut Vec<Value>,
     code: &mut String,
 ) -> bool {
@@ -538,7 +530,7 @@ pub(super) fn decompile_angular_3pt_dim(
         "dim_line_point": [arc_pt.x, arc_pt.y],
         "offset": offset,
     });
-    apply_json_color(&mut rec, color);
+    appearance.record(&mut rec);
     entities_json.push(rec);
     if !offset.is_finite() || offset <= 1e-9 {
         return false;
@@ -554,7 +546,7 @@ pub(super) fn decompile_angular_3pt_dim(
         fmt_num(p2.x),
         fmt_num(p2.y),
         fmt_num(offset),
-        fmt_color_opt(color),
+        appearance.js(),
     );
     true
 }
