@@ -73,6 +73,38 @@ function __checkKeys(method, opts, allowed) {
   }
 }
 
+function __layerSpec(name, opts, previous) {
+  if (typeof name !== "string" || !name.trim()) {
+    throw new CoachError("COACH_INVALID_LAYER", "layer name must be a non-empty string (e.g. d.layer(\"WALL\", { color: 1 }))", {
+      actual: name,
+    });
+  }
+  const o = opts || {};
+  __checkKeys("layer", opts, ["color", "rgb", "linetype", "lineweight", "transparency", "plot"]);
+  const spec = Object.assign({ name: name, color: 7 }, previous || {});
+  if (o.color !== undefined) {
+    if (!__isFiniteNum(o.color) || !Number.isInteger(o.color) || o.color < 1 || o.color > 255) {
+      throw new CoachError(
+        "COACH_INVALID_COLOR",
+        "layer color must be an ACI integer in 1..255 (or pass rgb: [r, g, b], e.g. { rgb: [255, 0, 0] })",
+        { actual: o.color, how_to_fix: "Pass color: 1..255 or rgb: [r, g, b] with 0..255 integers." }
+      );
+    }
+    spec.color = o.color;
+  }
+  if (o.rgb !== undefined) spec.rgb = o.rgb;
+  if (o.linetype !== undefined) spec.linetype = o.linetype;
+  if (o.lineweight !== undefined) spec.lineweight = o.lineweight;
+  if (o.transparency !== undefined) spec.transparency = o.transparency;
+  if (o.plot !== undefined) {
+    if (typeof o.plot !== "boolean") {
+      throw new CoachError("COACH_INVALID_OPTIONS", "layer.plot must be a boolean (true or false)", { actual: o.plot });
+    }
+    spec.plot = o.plot;
+  }
+  return spec;
+}
+
 function __commonOptsOnly(opts, extra) {
   const out = {};
   if (opts && typeof opts === "object") {
@@ -474,34 +506,7 @@ class Drawing {
   }
 
   layer(name, opts) {
-    if (typeof name !== "string" || !name.trim()) {
-      throw new CoachError("COACH_INVALID_LAYER", "layer name must be a non-empty string (e.g. d.layer(\"WALL\", { color: 1 }))", {
-        actual: name,
-      });
-    }
-    const o = opts || {};
-    __checkKeys("layer", opts, ["color", "rgb", "linetype", "lineweight", "transparency", "plot"]);
-    const spec = this._layers[name] || { name: name, color: 7 };
-    if (o.color !== undefined) {
-      if (!__isFiniteNum(o.color) || !Number.isInteger(o.color) || o.color < 1 || o.color > 255) {
-        throw new CoachError(
-          "COACH_INVALID_COLOR",
-          "layer color must be an ACI integer in 1..255 (or pass rgb: [r, g, b], e.g. { rgb: [255, 0, 0] })",
-          { actual: o.color, how_to_fix: "Pass color: 1..255 or rgb: [r, g, b] with 0..255 integers." }
-        );
-      }
-      spec.color = o.color;
-    }
-    if (o.rgb !== undefined) spec.rgb = o.rgb;
-    if (o.linetype !== undefined) spec.linetype = o.linetype;
-    if (o.lineweight !== undefined) spec.lineweight = o.lineweight;
-    if (o.transparency !== undefined) spec.transparency = o.transparency;
-    if (o.plot !== undefined) {
-      if (typeof o.plot !== "boolean") {
-        throw new CoachError("COACH_INVALID_OPTIONS", "layer.plot must be a boolean (true or false)", { actual: o.plot });
-      }
-      spec.plot = o.plot;
-    }
+    const spec = __layerSpec(name, opts, this._layers[name]);
     if (this._layerOrder.indexOf(name) === -1) {
       this._layerOrder.push(name);
     }
@@ -1873,15 +1878,7 @@ class EditTransaction {
   layer(name, opts) {
     const self = this;
     return this._withStep(function () {
-      if (typeof name !== "string" || !name.trim()) {
-        throw new CoachError("COACH_INVALID_LAYER", "layer name must be a non-empty string");
-      }
-      const o = opts || {};
-      const spec = { name: name, color: __isFiniteNum(o.color) ? o.color : 7 };
-      if (o.linetype) spec.linetype = o.linetype;
-      if (o.lineweight !== undefined) spec.lineweight = o.lineweight;
-      if (typeof o.plot === "boolean") spec.plot = o.plot;
-      self._layers.push(spec);
+      self._layers.push(__layerSpec(name, opts));
       return self;
     });
   }
