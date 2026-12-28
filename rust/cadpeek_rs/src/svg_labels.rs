@@ -867,14 +867,13 @@ pub(crate) fn export_labels_from_scene_opts(
             flush_group(active_group.take(), &measurer, &mut raw_items);
         }
 
-        let placement = TextPlacement::from_rich(pt_data.as_ref());
+        let resolved = ir.styles.get(*style);
+        let placement = TextPlacement::from_rich(pt_data.as_ref(), resolved.map_or(255, |s| s.alpha));
         let Some(sb) = measurer.measure_line_screen_bbox(&placement) else {
             continue;
         };
 
-        let layer = ir
-            .styles
-            .get(*style)
+        let layer = resolved
             .map(|s| s.layer_name.clone())
             .unwrap_or_default();
 
@@ -1638,8 +1637,13 @@ impl<'a> SvgEmitter<'a> {
         } else {
             String::new()
         };
+        let opacity = if placement.alpha == 255 {
+            String::new()
+        } else {
+            format!(" fill-opacity=\"{:.3}\"", f32::from(placement.alpha) / 255.0)
+        };
         let elem = format!(
-            "  <text x=\"{}\" y=\"{}\" font-size=\"{:.6}\" fill=\"{hex}\" stroke=\"none\" text-anchor=\"{anchor}\" font-family=\"Noto Sans CJK SC, sans-serif\"{length}{space_attr}{tf_attr}{dec_attr}{clip_attr}>{}</text>\n",
+            "  <text x=\"{}\" y=\"{}\" font-size=\"{:.6}\" fill=\"{hex}\"{opacity} stroke=\"none\" text-anchor=\"{anchor}\" font-family=\"Noto Sans CJK SC, sans-serif\"{length}{space_attr}{tf_attr}{dec_attr}{clip_attr}>{}</text>\n",
             fmt_coord(bx),
             fmt_coord(by + baseline_dy),
             px_h,
@@ -1871,7 +1875,7 @@ impl<'a> SvgEmitter<'a> {
                 }
                 RichPrimitive::PositionedText(pt_data) => {
                     let rgb = self.lut.resolve_resolved(style.color);
-                    let placement = TextPlacement::from_rich(pt_data.as_ref());
+                    let placement = TextPlacement::from_rich(pt_data.as_ref(), style.alpha);
                     self.emit_text(layer, pt_data.etype, &placement, rgb, pt_data.clip_id);
                 }
                 RichPrimitive::RasterQuad(rq) => {
