@@ -240,25 +240,40 @@ function __checkPos(v, label) {
   return v;
 }
 
-function polarPoints(count, radius, opts) {
-  const o = opts || {};
-  const n = Math.floor(count);
-  if (!Number.isFinite(n) || n <= 0) {
-    throw new CoachError("COACH_INVALID_COUNT", "polarArray count must be a positive integer", {
+function __arrayCount(count, label) {
+  if (!Number.isInteger(count) || count <= 0) {
+    throw new CoachError("COACH_INVALID_COUNT", label + " must be a positive integer", {
       actual: count,
       expected: "integer >= 1",
     });
   }
+  return count;
+}
+
+function polarPoints(count, radius, opts) {
+  __checkKeys("polarPoints", opts, ["center", "startDeg", "stepDeg"]);
+  const o = opts || {};
+  const n = __arrayCount(count, "polarArray count");
   __checkPos(radius, "radius");
-  const center = o.center ? __checkPt(o.center, "center") : [0, 0];
-  const startDeg = __isFiniteNum(o.startDeg) ? o.startDeg : 0;
-  const stepDeg = __isFiniteNum(o.stepDeg) ? o.stepDeg : 360 / n;
+  const center = o.center === undefined ? [0, 0] : o.center;
+  // These coordinates are consumed immediately, before the writer can resolve snaps.
+  if (!Array.isArray(center) || !__isFiniteNum(center[0]) || !__isFiniteNum(center[1])) {
+    throw new CoachError("COACH_INVALID_POINT", "polarArray center must be a finite [x, y] pair");
+  }
+  const startDeg = o.startDeg === undefined ? 0 : o.startDeg;
+  const stepDeg = o.stepDeg === undefined ? 360 / n : o.stepDeg;
+  if (!__isFiniteNum(startDeg) || !__isFiniteNum(stepDeg)) {
+    throw new CoachError("COACH_INVALID_ANGLE", "polarArray startDeg and stepDeg must be finite numbers");
+  }
   const pts = [];
   for (let i = 0; i < n; i++) {
     const angleDeg = startDeg + i * stepDeg;
     const rad = (angleDeg * Math.PI) / 180;
     const x = center[0] + radius * Math.cos(rad);
     const y = center[1] + radius * Math.sin(rad);
+    if (!__isFiniteNum(x) || !__isFiniteNum(y)) {
+      throw new CoachError("COACH_INVALID_POINT", "polarArray produced non-finite coordinates");
+    }
     pts.push({ index: i, x: x, y: y, angleDeg: angleDeg });
   }
   return pts;
@@ -1456,8 +1471,8 @@ class Drawing {
     const op = {
       op: "array",
       ref: __deriveRef(target),
-      rows: Math.floor(rows),
-      cols: Math.floor(cols),
+      rows: __arrayCount(rows, "array rows"),
+      cols: __arrayCount(cols, "array cols"),
       spacing: __checkPt(spacing, "array.spacing"),
     };
     if (o.id) op.id = String(o.id);
