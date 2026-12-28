@@ -131,12 +131,165 @@ impl PaperSpaceCullBoxes {
     }
 }
 
+/// Cached block summary entry: conservative local AABB, whether every transitive child is
+/// eligible for sub-pixel culling (excludes `Point`/`Text`/`Dimension`/`Ray`/`XLine`/etc.),
+/// and conservative leaf entity count for downstream HLOD proxies.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BlockBoundsEntry {
+    bounds: ConservativeBounds,
+    subpixel_safe: bool,
+    leaf_count: usize,
+}
+
+/// Screen-space sub-pixel culling threshold passed into [`ModelBBoxIndex::should_visit_rich`].
+#[derive(Debug, Clone, Copy)]
+pub struct SubpixelCullSpec {
+    pub px_per_unit: f64,
+    pub threshold_px: f64,
+    pub rot_cos: f64,
+    pub rot_sin: f64,
+    pub do_rot: bool,
+}
+
+/// Spatial + sub-pixel culling policy shared by top-level and PaperSpace rich traversals.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RichVisitCull<'a> {
+    pub boxes: Option<&'a PaperSpaceCullBoxes>,
+    pub subpixel: Option<SubpixelCullSpec>,
+}
+
+/// True iff `entity` as a standalone leaf may be skipped when its projected AABB is `< 0.35px`
+/// (protects markers like `POINT`, text/missing-glyph diagnostics, dimensions, and infinite rays).
+#[inline]
+pub fn is_subpixel_cullable_entity(entity: &EntityType) -> bool {
+    !matches!(
+        entity,
+        EntityType::Text(_)
+            | EntityType::MText(_)
+            | EntityType::AttributeEntity(_)
+            | EntityType::AttributeDefinition(_)
+            | EntityType::Tolerance(_)
+            | EntityType::Table(_)
+            | EntityType::Dimension(_)
+            | EntityType::MultiLeader(_)
+            | EntityType::Point(_)
+            | EntityType::Ray(_)
+            | EntityType::XLine(_)
+    )
+}
+
+/// Parameters for building a draw-order-preserving [`SpatialOrderIndex`].
+pub struct SpatialBuildConfig<'a> {
+    pub doc: &'a CadDocument,
+    pub bbox_index: &'a ModelBBoxIndex,
+    pub anno_scale_name: &'a str,
+    pub eval_mat: &'a Mat4,
+    pub xref_names_lower: Option<&'a HashSet<String>>,
+}
+
+/// Draw-order-preserving `rstar::RTree` spatial index over bounded entities plus an explicit list
+/// of unbounded/XREF entity indices that must always be visited.
+pub struct SpatialOrderIndex {
+    rtree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+    unbounded_indices: Vec<usize>,
+}
+
+impl SpatialOrderIndex {
+    /// Bulk-load a spatial index preserving the iteration order index (`0..N`) of `ents`.
+    pub fn build_for_entities<'a>(
+        cfg: &SpatialBuildConfig<'_>,
+        ents: impl Iterator<Item = &'a EntityType>,
+    ) -> Self {
+        let mut bounded = Vec::new();
+        let mut unbounded_indices = Vec::new();
+        for (idx, ent) in ents.enumerate() {
+            if let Some(ins) = as_insert(ent) {
+                if cfg
+                    .xref_names_lower
+                    .is_some_and(|xs| xs.contains(&ins.block_name.to_ascii_lowercase()))
+                {
+                    unbounded_indices.push(idx);
+                    continue;
+                }
+            }
+            match cfg.bbox_index.entity_bounds_under_rich(
+                cfg.doc,
+                ent,
+                cfg.eval_mat,
+                cfg.anno_scale_name,
+            ) {
+                ConservativeBounds::Empty => {}
+                ConservativeBounds::Unbounded => unbounded_indices.push(idx),
+                ConservativeBounds::Finite([x0, y0, x1, y1]) => {
+                    bounded.push(GeomWithData::new(
+                        Rectangle::from_corners([x0, y0], [x1, y1]),
+                        idx,
+                    ));
+                }
+            }
+        }
+        Self {
+            rtree: RTree::bulk_load(bounded),
+            unbounded_indices,
+        }
+    }
+
+    /// Query surviving sorted indices intersecting any box in `boxes`, merged with unbounded entries.
+    pub fn query_indices(&self, boxes: &[[f64; 4]]) -> Vec<usize> {
+        let mut hits = self.unbounded_indices.clone();
+        for &b in boxes {
+            if !b.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let env = AABB::from_corners([b[0], b[1]], [b[2], b[3]]);
+            hits.extend(self.rtree.locate_in_envelope_intersecting(env).map(|it| it.data));
+        }
+        hits.sort_unstable();
+        if boxes.len() > 1 {
+            hits.dedup();
+        }
+        hits
+    }
+
+    /// Inverse-project PaperSpace `cull_boxes` through planar `vp_mat` and return the matching
+    /// ModelSpace handles in their exact draw order (`None` when `vp_mat` is singular).
+    pub fn query_handles_for_viewport(
+        &self,
+        ordered_handles: &[Handle],
+        vp_mat: &Mat4,
+        cull_boxes: &PaperSpaceCullBoxes,
+    ) -> Option<Vec<Handle>> {
+        let inv = SceneMat2D::projected(*vp_mat).try_inverse()?;
+        let mut model_boxes = Vec::with_capacity(cull_boxes.boxes.len());
+        for &[x0, y0, x1, y1] in &cull_boxes.boxes {
+            let mut bb: Option<[f64; 4]> = None;
+            for (cx, cy) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+                let (wx, wy) = inv.apply(cx, cy);
+                if !extend_bb(&mut bb, wx, wy) {
+                    return None;
+                }
+            }
+            if let Some([mx0, my0, mx1, my1]) = bb {
+                let diag = (mx1 - mx0).hypot(my1 - my0);
+                let pad = (diag * 1e-4).max(1e-4);
+                model_boxes.push([mx0 - pad, my0 - pad, mx1 + pad, my1 + pad]);
+            }
+        }
+        let idxs = self.query_indices(&model_boxes);
+        Some(
+            idxs.into_iter()
+                .filter_map(|i| ordered_handles.get(i).copied())
+                .collect(),
+        )
+    }
+}
+
 /// Precomputed conservative local bounding boxes for all non-space `BlockRecord`s in a document.
 ///
 /// Built once per PaperSpace layout in O(N) arithmetic (zero `i_overlay`, zero font decoding)
 /// and shared read-only across all viewports in both `scene_ir` and `rich_ir`.
 pub struct ModelBBoxIndex {
-    block_bounds: HashMap<String, ConservativeBounds>,
+    block_bounds: HashMap<String, BlockBoundsEntry>,
 }
 
 impl ModelBBoxIndex {
@@ -146,7 +299,7 @@ impl ModelBBoxIndex {
         layer_states: &HashMap<String, LayerState>,
         anno_scale_name: &str,
     ) -> Self {
-        let mut memo: HashMap<String, ConservativeBounds> =
+        let mut memo: HashMap<String, BlockBoundsEntry> =
             HashMap::with_capacity(doc.block_records.len());
         let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
         for br in doc.block_records.iter() {
@@ -169,6 +322,34 @@ impl ModelBBoxIndex {
         Self { block_bounds: memo }
     }
 
+    /// Return conservative bounds, sub-pixel safety, and leaf count for a named block definition.
+    #[inline]
+    pub fn block_info(&self, block_name: &str) -> Option<(ConservativeBounds, bool, usize)> {
+        self.block_bounds
+            .get(&block_name.to_ascii_lowercase())
+            .map(|e| (e.bounds, e.subpixel_safe, e.leaf_count))
+    }
+
+    /// True iff `entity` (including transitive `INSERT` children & visible attributes) contains
+    /// zero protected primitives (`POINT`, text, `DIMENSION`, `TABLE`, `RAY`, `XLINE`, `XREF`).
+    #[inline]
+    pub fn entity_subpixel_safe(&self, entity: &EntityType) -> bool {
+        if let Some(ins) = as_insert(entity) {
+            let has_visible_attr = ins
+                .attributes
+                .iter()
+                .any(|a| !a.flags.invisible && !a.common.invisible);
+            if has_visible_attr {
+                return false;
+            }
+            return self
+                .block_bounds
+                .get(&ins.block_name.to_ascii_lowercase())
+                .is_some_and(|e| e.subpixel_safe);
+        }
+        is_subpixel_cullable_entity(entity)
+    }
+
     /// Evaluate a guaranteed-conservative XY AABB for `entity` under `parent_mat` (e.g. `vp_mat`
     /// composed with any enclosing block transforms).
     ///
@@ -181,39 +362,29 @@ impl ModelBBoxIndex {
         parent_mat: &Mat4,
         anno_scale_name: &str,
     ) -> ConservativeBounds {
-        if !parent_mat.0.iter().all(|v| v.is_finite()) {
-            return ConservativeBounds::Unbounded;
-        }
-        // Only prune under planar 2D-compatible matrices (no Z-to-XY projection coupling).
-        if parent_mat.0[2].abs() > 1e-12 || parent_mat.0[6].abs() > 1e-12 {
-            return ConservativeBounds::Unbounded;
-        }
-        let c = entity.common();
-        let eff_mat = if c.xdictionary_handle.is_some() {
-            // Text-like entities with xdictionary may host FIELD text whose resolved string
-            // differs in length from raw `value`: never risk pruning them.
-            if matches!(
-                entity,
-                EntityType::Text(_)
-                    | EntityType::MText(_)
-                    | EntityType::AttributeEntity(_)
-                    | EntityType::AttributeDefinition(_)
-            ) {
-                return ConservativeBounds::Unbounded;
+        match resolve_entity_eval_mat(doc, entity, parent_mat, anno_scale_name) {
+            Ok(eff_mat) => {
+                conservative_entity_bounds_mat(doc, entity, &eff_mat, &self.block_bounds, true)
             }
-            let Some(anno_mat) = evaluate_entity_annotative_mat2d(doc, entity, anno_scale_name)
-            else {
-                return ConservativeBounds::Empty;
-            };
-            if anno_mat.is_identity() {
-                *parent_mat
-            } else {
-                parent_mat.mul(&anno_mat.embedded())
+            Err(early) => early,
+        }
+    }
+
+    /// Geometry-tight conservative XY AABB for rich rendering/PDF R-Tree pruning: omits empty
+    /// cell origins so `INSERT`s placed at `(0,0)` whose block geometry sits elsewhere are culled.
+    pub(crate) fn entity_bounds_under_rich(
+        &self,
+        doc: &CadDocument,
+        entity: &EntityType,
+        parent_mat: &Mat4,
+        anno_scale_name: &str,
+    ) -> ConservativeBounds {
+        match resolve_entity_eval_mat(doc, entity, parent_mat, anno_scale_name) {
+            Ok(eff_mat) => {
+                conservative_entity_bounds_mat(doc, entity, &eff_mat, &self.block_bounds, false)
             }
-        } else {
-            *parent_mat
-        };
-        conservative_entity_bounds_mat(doc, entity, &eff_mat, &self.block_bounds)
+            Err(early) => early,
+        }
     }
 
     /// Return `false` ONLY when `entity` is mathematically guaranteed to fall completely outside
@@ -233,6 +404,49 @@ impl ModelBBoxIndex {
             ConservativeBounds::Finite(bb) => cull_boxes.intersects(bb),
         }
     }
+
+    /// Unified rich-IR visibility predicate combining conservative box clipping and optional
+    /// sub-pixel pruning across arbitrary nesting depths.
+    #[inline]
+    pub fn should_visit_rich(
+        &self,
+        doc: &CadDocument,
+        entity: &EntityType,
+        eval_mat: &Mat4,
+        anno_scale_name: &str,
+        cull: &RichVisitCull<'_>,
+    ) -> bool {
+        match self.entity_bounds_under_rich(doc, entity, eval_mat, anno_scale_name) {
+            ConservativeBounds::Unbounded => true,
+            ConservativeBounds::Empty => false,
+            ConservativeBounds::Finite(bb) => {
+                if let Some(boxes) = cull.boxes {
+                    if !boxes.intersects(bb) {
+                        return false;
+                    }
+                }
+                if let Some(sp) = cull.subpixel {
+                    if self.entity_subpixel_safe(entity) {
+                        let raw_w = bb[2] - bb[0];
+                        let raw_h = bb[3] - bb[1];
+                        let (w, h) = if sp.do_rot {
+                            let ca = sp.rot_cos.abs();
+                            let sa = sp.rot_sin.abs();
+                            (raw_w * ca + raw_h * sa, raw_w * sa + raw_h * ca)
+                        } else {
+                            (raw_w, raw_h)
+                        };
+                        if w * sp.px_per_unit < sp.threshold_px
+                            && h * sp.px_per_unit < sp.threshold_px
+                        {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
 }
 
 fn compute_block_bounds_rec(
@@ -242,33 +456,59 @@ fn compute_block_bounds_rec(
     block_name: &str,
     depth: usize,
     stack: &mut Vec<String>,
-    memo: &mut HashMap<String, ConservativeBounds>,
-) -> ConservativeBounds {
+    memo: &mut HashMap<String, BlockBoundsEntry>,
+) -> BlockBoundsEntry {
     let key = block_name.to_ascii_lowercase();
     if let Some(&cached) = memo.get(&key) {
         return cached;
     }
     match check_block_expand(depth, block_name, stack) {
         BlockExpandGuard::Allow => {}
-        BlockExpandGuard::EmptyName => return ConservativeBounds::Empty,
+        BlockExpandGuard::EmptyName => {
+            return BlockBoundsEntry {
+                bounds: ConservativeBounds::Empty,
+                subpixel_safe: true,
+                leaf_count: 0,
+            };
+        }
         BlockExpandGuard::DepthExceeded | BlockExpandGuard::CycleDetected => {
-            return ConservativeBounds::Unbounded;
+            return BlockBoundsEntry {
+                bounds: ConservativeBounds::Unbounded,
+                subpixel_safe: false,
+                leaf_count: 0,
+            };
         }
     }
     let Some(br) = resolve_block_record(doc, block_name) else {
-        return ConservativeBounds::Unbounded;
+        return BlockBoundsEntry {
+            bounds: ConservativeBounds::Unbounded,
+            subpixel_safe: false,
+            leaf_count: 0,
+        };
     };
     if br.flags.is_xref || br.flags.is_xref_overlay {
-        memo.insert(key, ConservativeBounds::Unbounded);
-        return ConservativeBounds::Unbounded;
+        let entry = BlockBoundsEntry {
+            bounds: ConservativeBounds::Unbounded,
+            subpixel_safe: false,
+            leaf_count: 0,
+        };
+        memo.insert(key, entry);
+        return entry;
     }
     if br.entity_handles.is_empty() {
-        memo.insert(key, ConservativeBounds::Empty);
-        return ConservativeBounds::Empty;
+        let entry = BlockBoundsEntry {
+            bounds: ConservativeBounds::Empty,
+            subpixel_safe: true,
+            leaf_count: 0,
+        };
+        memo.insert(key, entry);
+        return entry;
     }
 
     stack.push(block_name.to_string());
     let mut acc = ConservativeBounds::Empty;
+    let mut subpixel_safe = true;
+    let mut leaf_count = 0usize;
     for &eh in &br.entity_handles {
         let Some(child) = doc.get_entity(eh) else {
             continue;
@@ -296,6 +536,7 @@ fn compute_block_bounds_rec(
                     | EntityType::AttributeDefinition(_)
             ) {
                 acc = ConservativeBounds::Unbounded;
+                subpixel_safe = false;
                 break;
             }
             match evaluate_entity_annotative_mat2d(doc, child, anno_scale_name) {
@@ -307,11 +548,19 @@ fn compute_block_bounds_rec(
             Mat4::IDENTITY
         };
         let child_bounds = if let Some(sub_ins) = as_insert(child) {
-            let (_, _, grid_trunc) = minsert_grid_dims(sub_ins, MAX_MINSERT_DIM);
+            let has_visible_attr = sub_ins
+                .attributes
+                .iter()
+                .any(|a| !a.flags.invisible && !a.common.invisible);
+            if has_visible_attr {
+                subpixel_safe = false;
+            }
+            let (rx, cy, grid_trunc) = minsert_grid_dims(sub_ins, MAX_MINSERT_DIM);
             if grid_trunc {
+                subpixel_safe = false;
                 ConservativeBounds::Unbounded
             } else {
-                let sub_b = compute_block_bounds_rec(
+                let sub_entry = compute_block_bounds_rec(
                     doc,
                     layer_states,
                     anno_scale_name,
@@ -320,26 +569,78 @@ fn compute_block_bounds_rec(
                     stack,
                     memo,
                 );
-                transform_insert_conservative(doc, sub_ins, &child_mat, sub_b)
+                subpixel_safe &= sub_entry.subpixel_safe;
+                let cells = (rx as usize).saturating_mul(cy as usize);
+                leaf_count = leaf_count.saturating_add(sub_entry.leaf_count.saturating_mul(cells));
+                transform_insert_conservative(doc, sub_ins, &child_mat, sub_entry.bounds, true)
             }
         } else {
+            if !is_subpixel_cullable_entity(child) {
+                subpixel_safe = false;
+            }
+            leaf_count = leaf_count.saturating_add(1);
             conservative_leaf_bounds(child, &child_mat)
         };
         acc = acc.merge(child_bounds);
         if matches!(acc, ConservativeBounds::Unbounded) {
+            subpixel_safe = false;
             break;
         }
     }
     stack.pop();
-    memo.insert(key, acc);
-    acc
+    let entry = BlockBoundsEntry {
+        bounds: acc,
+        subpixel_safe,
+        leaf_count,
+    };
+    memo.insert(key, entry);
+    entry
+}
+
+fn resolve_entity_eval_mat(
+    doc: &CadDocument,
+    entity: &EntityType,
+    parent_mat: &Mat4,
+    anno_scale_name: &str,
+) -> Result<Mat4, ConservativeBounds> {
+    if !parent_mat.0.iter().all(|v| v.is_finite()) {
+        return Err(ConservativeBounds::Unbounded);
+    }
+    // Only prune under planar 2D-compatible matrices (no Z-to-XY projection coupling).
+    if parent_mat.0[2].abs() > 1e-12 || parent_mat.0[6].abs() > 1e-12 {
+        return Err(ConservativeBounds::Unbounded);
+    }
+    let c = entity.common();
+    if c.xdictionary_handle.is_some() {
+        // Text-like entities with xdictionary may host FIELD text whose resolved string
+        // differs in length from raw `value`: never risk pruning them.
+        if matches!(
+            entity,
+            EntityType::Text(_)
+                | EntityType::MText(_)
+                | EntityType::AttributeEntity(_)
+                | EntityType::AttributeDefinition(_)
+        ) {
+            return Err(ConservativeBounds::Unbounded);
+        }
+        let Some(anno_mat) = evaluate_entity_annotative_mat2d(doc, entity, anno_scale_name) else {
+            return Err(ConservativeBounds::Empty);
+        };
+        return Ok(if anno_mat.is_identity() {
+            *parent_mat
+        } else {
+            parent_mat.mul(&anno_mat.embedded())
+        });
+    }
+    Ok(*parent_mat)
 }
 
 fn conservative_entity_bounds_mat(
     doc: &CadDocument,
     entity: &EntityType,
     mat: &Mat4,
-    block_bounds: &HashMap<String, ConservativeBounds>,
+    block_bounds: &HashMap<String, BlockBoundsEntry>,
+    include_cell_origin: bool,
 ) -> ConservativeBounds {
     if let Some(ins) = as_insert(entity) {
         let (_, _, grid_trunc) = minsert_grid_dims(ins, MAX_MINSERT_DIM);
@@ -347,10 +648,10 @@ fn conservative_entity_bounds_mat(
             return ConservativeBounds::Unbounded;
         }
         let key = ins.block_name.to_ascii_lowercase();
-        let Some(&sub_b) = block_bounds.get(&key) else {
+        let Some(&sub_entry) = block_bounds.get(&key) else {
             return ConservativeBounds::Unbounded;
         };
-        return transform_insert_conservative(doc, ins, mat, sub_b);
+        return transform_insert_conservative(doc, ins, mat, sub_entry.bounds, include_cell_origin);
     }
     conservative_leaf_bounds(entity, mat)
 }
@@ -360,6 +661,7 @@ fn transform_insert_conservative(
     ins: &Insert,
     parent_mat: &Mat4,
     block_local: ConservativeBounds,
+    include_cell_origin: bool,
 ) -> ConservativeBounds {
     if matches!(block_local, ConservativeBounds::Unbounded) {
         return ConservativeBounds::Unbounded;
@@ -372,10 +674,16 @@ fn transform_insert_conservative(
     let mut bb: Option<[f64; 4]> = None;
     for cell in &corners {
         let child_world = parent_mat.mul(&cell.mat4);
-        // Always include cell origin so BlockInstanceRow for an empty block is never falsely pruned.
-        let (ox, oy) = child_world.apply_xyz_xy(base_pt.x, base_pt.y, base_pt.z);
-        if !extend_bb(&mut bb, ox, oy) {
+        // 2D `block_local` drops Z elevations; any 3D Z-to-XY coupling invalidates XY projection at z=0.
+        if child_world.0[2].abs() > 1e-12 || child_world.0[6].abs() > 1e-12 {
             return ConservativeBounds::Unbounded;
+        }
+        if include_cell_origin {
+            // Keep cell origin in `scene_ir` so BlockInstanceRow for an empty block is never pruned.
+            let (ox, oy) = child_world.apply_xyz_xy(base_pt.x, base_pt.y, base_pt.z);
+            if !extend_bb(&mut bb, ox, oy) {
+                return ConservativeBounds::Unbounded;
+            }
         }
         if let ConservativeBounds::Finite(lbb) = block_local {
             for &(lx, ly) in &[
@@ -2168,4 +2476,65 @@ pub(super) fn push_viewport_frame_entity(ctx: &mut BuildCtx<'_>, vp: &Viewport, 
         rotation_deg: 0.0,
         ..Default::default()
     });
+}
+
+#[cfg(test)]
+mod bounds_3d_tests {
+    use super::*;
+    use acadrust::entities::{
+        hatch::{BoundaryPath, PolylineEdge},
+        Hatch, Insert,
+    };
+    use acadrust::tables::BlockRecord;
+    use acadrust::types::Vector3;
+
+    #[test]
+    fn tilted_3d_insert_with_elevated_hatch_is_never_falsely_culled() {
+        let mut doc = CadDocument::new();
+        let mut br = BlockRecord::new("H3D");
+        let bh = doc.allocate_handle();
+        br.handle = bh;
+        doc.block_records.add(br).unwrap();
+
+        let mut hatch = Hatch::default();
+        hatch.common.owner_handle = bh;
+        hatch.elevation = 7.0;
+        hatch.normal = Vector3::new(0.0, 0.0, 1.0);
+        let mut path = BoundaryPath::default();
+        path.edges.push(BoundaryEdge::Polyline(PolylineEdge {
+            vertices: vec![
+                Vector3::new(1.0, 2.0, 0.0),
+                Vector3::new(5.0, 2.0, 0.0),
+                Vector3::new(5.0, 7.0, 0.0),
+                Vector3::new(1.0, 7.0, 0.0),
+            ],
+            is_closed: true,
+        }));
+        hatch.paths.push(path);
+        doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+
+        let mut ins = Insert::new("H3D", Vector3::new(10.0, 20.0, 30.0));
+        ins.normal = Vector3::new(0.0, 0.8, 0.6);
+        let ins_ent = EntityType::Insert(ins.clone());
+        doc.add_entity(ins_ent.clone()).unwrap();
+
+        let idx = ModelBBoxIndex::build(&doc, &HashMap::new(), "");
+        let bounds = idx.entity_bounds_under(&doc, &ins_ent, &Mat4::IDENTITY, "");
+        assert!(
+            matches!(bounds, ConservativeBounds::Unbounded),
+            "3D-extruded INSERT must stay Unbounded rather than projecting z=0 block bbox"
+        );
+        // Must still visit even when cropped tightly to WCS hatch range after Z elevation shifts XY
+        let boxes = PaperSpaceCullBoxes::single([0.0, -100.0, 50.0, 100.0]);
+        assert!(idx.should_visit_rich(
+            &doc,
+            &ins_ent,
+            &Mat4::IDENTITY,
+            "",
+            &RichVisitCull {
+                boxes: Some(&boxes),
+                subpixel: None,
+            },
+        ));
+    }
 }
