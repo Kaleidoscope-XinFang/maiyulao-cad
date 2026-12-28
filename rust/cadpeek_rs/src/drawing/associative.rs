@@ -35,7 +35,6 @@ use super::{
 };
 use crate::writeback::references;
 use acadrust::{
-    entities::Entity,
     objects::ObjectType,
     types::Transform,
     CadDocument, EntityType, Handle, Vector3,
@@ -240,10 +239,10 @@ pub(super) fn apply_hatch_transform(
     let solid_defaults = (old_h.pattern_angle, old_h.pattern_scale);
     if let Some(delta) = translation_delta {
         *next = old.clone();
-        if let EntityType::Hatch(h) = next {
-            h.common.raw_record = None;
-            Entity::translate(h.as_mut(), point(delta));
-        }
+        // The entity dispatcher translates the pattern and the world-space
+        // XDATA positions (1011). Translating the inner Hatch skips XDATA.
+        next.translate(point(delta));
+        next.common_mut().raw_record = None;
     } else {
         next.apply_transform(matrix);
         if let EntityType::Hatch(h) = next {
