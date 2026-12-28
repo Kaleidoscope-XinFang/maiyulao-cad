@@ -1572,30 +1572,9 @@ class Drawing {
   }
 
   block(name, builderOrEntities, opts) {
-    if (typeof name !== "string" || !name.trim()) {
-      throw new CoachError("COACH_INVALID_BLOCK", "block name must be a non-empty string");
-    }
-    const o = opts || {};
     __checkKeys("block", opts, ["base_point"]);
-    let ents;
-    if (typeof builderOrEntities === "function") {
-      const sub = new Drawing({ units: this.units, _collector: true });
-      builderOrEntities(sub);
-      ents = sub._entities;
-      for (let i = 0; i < sub._layerOrder.length; i++) {
-        this._ensureLayer(sub._layerOrder[i]);
-      }
-    } else if (Array.isArray(builderOrEntities)) {
-      ents = builderOrEntities;
-    } else {
-      throw new CoachError(
-        "COACH_INVALID_BLOCK",
-        "block second argument must be a builder function or entity array"
-      );
-    }
-    const blk = { name: name, entities: ents };
-    if (o.base_point) blk.base_point = __checkPt(o.base_point, "block.base_point");
-    this._blocks.push(blk);
+    const layers = __appendBlock(this._blocks, this.units, name, builderOrEntities, opts);
+    for (let i = 0; i < layers.length; i++) this._ensureLayer(layers[i]);
     return this;
   }
 
@@ -1722,6 +1701,33 @@ class Drawing {
   dispose() {
     return this.close();
   }
+}
+
+function __appendBlock(blocks, units, name, builderOrEntities, opts) {
+  if (typeof name !== "string" || !name.trim()) {
+    throw new CoachError("COACH_INVALID_BLOCK", "block name must be a non-empty string");
+  }
+  let sub;
+  let entities;
+  if (typeof builderOrEntities === "function") {
+    sub = new Drawing({ units: units, _collector: true });
+    builderOrEntities(sub);
+    entities = sub._entities;
+  } else if (Array.isArray(builderOrEntities)) {
+    entities = builderOrEntities;
+  } else {
+    throw new CoachError("COACH_INVALID_BLOCK", "block second argument must be a builder function or entity array");
+  }
+  const block = { name: name, entities: entities };
+  if (opts && opts.base_point) block.base_point = __checkPt(opts.base_point, "block.base_point");
+
+  // Definitions are document-wide. Queue children before the INSERTs that use
+  // them, and let the native writer enforce uniqueness and expansion limits.
+  if (sub) {
+    for (let i = 0; i < sub._blocks.length; i++) blocks.push(sub._blocks[i]);
+  }
+  blocks.push(block);
+  return sub ? sub._layerOrder : [];
 }
 
 function __normalizeTarget(item) {
@@ -1917,23 +1923,7 @@ class EditTransaction {
   block(name, builderOrEntities, opts) {
     const self = this;
     return this._withStep(function () {
-      if (typeof name !== "string" || !name.trim()) {
-        throw new CoachError("COACH_INVALID_BLOCK", "block name must be a non-empty string");
-      }
-      const o = opts || {};
-      let ents;
-      if (typeof builderOrEntities === "function") {
-        const sub = new Drawing({ units: self._units, _collector: true });
-        builderOrEntities(sub);
-        ents = sub._entities;
-      } else if (Array.isArray(builderOrEntities)) {
-        ents = builderOrEntities;
-      } else {
-        throw new CoachError("COACH_INVALID_BLOCK", "block expects builder function or entity array");
-      }
-      const blk = { name: name, entities: ents };
-      if (o.base_point) blk.base_point = __checkPt(o.base_point, "block.base_point");
-      self._blocks.push(blk);
+      __appendBlock(self._blocks, self._units, name, builderOrEntities, opts);
       return self;
     });
   }
