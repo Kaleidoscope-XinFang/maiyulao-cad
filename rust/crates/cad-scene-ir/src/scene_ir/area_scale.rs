@@ -36,11 +36,22 @@ pub fn loop_area_unavailable_reason(reasons: &[String], existing: Option<String>
     }
 }
 
+impl NormalizedScene {
+    /// A drawing-wide unit note may be outside the selected layer or window.
+    /// Its visibility must still agree with the other calibration evidence.
+    pub fn unit_note_texts(&self, include_occluded: bool) -> impl Iterator<Item = &str> {
+        self.entities
+            .iter()
+            .filter(move |e| include_occluded || !e.occluded_by_wipeout)
+            .filter_map(|e| e.text.as_deref())
+    }
+}
+
 impl CachedAllLoops {
     pub fn calibrate_area(&self, scene: &NormalizedScene, opts: AreaScaleOptions) -> AreaCalibration {
         let AreaScaleOptions { bbox, include_occluded, explicit_to_m, scale_arg, unit_mismatch } = opts;
         let vote = crate::detect_declared_unit_vote_from_texts(
-            scene.entities.iter().filter_map(|e| e.text.as_deref()),
+            scene.unit_note_texts(include_occluded),
             bbox.is_some(),
         );
         let samples = scene.dim_samples_view(bbox);

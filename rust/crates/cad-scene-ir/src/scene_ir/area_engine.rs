@@ -3510,10 +3510,7 @@ pub(super) fn scaled_closed_loops(
 
     let raw_unit_mismatch = crate::detect_unit_mismatch_from_texts(
         scene.units.insunits_code,
-        scene
-            .entities
-            .iter()
-            .filter_map(|e| e.text.as_deref()),
+        scene.unit_note_texts(include_occluded),
     );
     let AreaCalibration {
         resolved_to_m, calibrated_scale, scale_source, area_m2_unavailable_reason,

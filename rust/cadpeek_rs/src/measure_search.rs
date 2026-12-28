@@ -656,12 +656,7 @@ pub fn stats_impl_with_opts(
     let unit_mismatch_warning = if effective_layout.eq_ignore_ascii_case("Model") {
         detect_unit_mismatch_from_texts(
             cached.doc.header.insertion_units,
-            scene
-                .entities
-                .iter()
-                .filter(|e| !e.occluded_by_wipeout)
-                .filter_map(|e| e.text.as_deref())
-                .filter(|s| !s.is_empty()),
+            scene.unit_note_texts(include_occluded),
         )
     } else {
         None
