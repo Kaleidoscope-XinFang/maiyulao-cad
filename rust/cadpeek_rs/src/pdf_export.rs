@@ -906,6 +906,8 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             primary: self.font_metrics.zip(self.font.as_ref()),
             fallbacks: self.fallback_fonts,
         };
+        let opacity = NormalizedF32::new(f32::from(placement.alpha) / 255.0)
+            .unwrap_or(NormalizedF32::ONE);
         if let Some(shx_reg) = self.shx_reg {
             let stroke_w_pt = if self.pens.is_some() {
                 (self.base_lw * 0.80).max(0.14)
@@ -918,6 +920,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 vp: self.vp,
                 rgb_col,
                 stroke_w_pt,
+                opacity,
             };
             if shx_text::try_emit_pdfshx2(self.surface, placement, cleaned, &ctx) {
                 let font_pt = (height_world.abs()
@@ -971,7 +974,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         self.surface.set_stroke(None);
         self.surface.set_fill(Some(Fill {
             paint: rgb::Color::new(rgb_col.0, rgb_col.1, rgb_col.2).into(),
-            opacity: NormalizedF32::ONE,
+            opacity,
             rule: FillRule::NonZero,
         }));
         let ly = y + font_pt * 0.85 * v_align;
@@ -991,7 +994,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     miter_limit: 4.0,
                     line_cap: LineCap::Butt,
                     line_join: LineJoin::Miter,
-                    opacity: NormalizedF32::ONE,
+                    opacity,
                     dash: None,
                 }));
                 self.surface.draw_path(&up);
@@ -1569,7 +1572,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     self.emit_cached_point_marker(cx, cy, rgb_col, alpha_f);
                 }
                 RichPrimitive::PositionedText(pt_data) => {
-                    let placement = TextPlacement::from_rich(pt_data.as_ref());
+                    let placement = TextPlacement::from_rich(pt_data.as_ref(), style.alpha);
                     self.draw_text_line(&placement, rgb_col);
                 }
             }

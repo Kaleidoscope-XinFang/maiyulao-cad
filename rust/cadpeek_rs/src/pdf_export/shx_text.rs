@@ -159,6 +159,8 @@ pub(super) struct ShxPdfCtx<'a> {
     pub vp: PdfViewport,
     pub rgb_col: (u8, u8, u8),
     pub stroke_w_pt: f32,
+    /// Applies to painted strokes and fallback spans. Keep the search overlay invisible.
+    pub opacity: NormalizedF32,
 }
 
 fn emit_shx_strokes(
@@ -213,7 +215,7 @@ fn emit_shx_strokes(
                 miter_limit: 4.0,
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Round,
-                opacity: NormalizedF32::ONE,
+                opacity: ctx.opacity,
                 dash: None,
             }));
             surface.draw_path(&path);
@@ -275,7 +277,7 @@ pub(super) fn try_emit_pdfshx2(
         surface.set_stroke(None);
         surface.set_fill(Some(Fill {
             paint: rgb::Color::new(ctx.rgb_col.0, ctx.rgb_col.1, ctx.rgb_col.2).into(),
-            opacity: NormalizedF32::ONE,
+            opacity: ctx.opacity,
             rule: FillRule::NonZero,
         }));
         for span in &hybrid.fallback_spans {

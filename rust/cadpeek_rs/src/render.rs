@@ -1527,7 +1527,7 @@ pub(crate) struct TextPlacement<'a> {
 
 impl<'a> TextPlacement<'a> {
     #[inline]
-    pub(crate) fn from_rich(pt: &'a crate::rich_ir::PositionedTextData) -> Self {
+    pub(crate) fn from_rich(pt: &'a crate::rich_ir::PositionedTextData, alpha: u8) -> Self {
         Self {
             text: pt.text.as_str(),
             anchor_world: pt.anchor_world,
@@ -1539,7 +1539,7 @@ impl<'a> TextPlacement<'a> {
             underlined: pt.underlined,
             primary_font: pt.primary_font.as_str(),
             big_font: pt.big_font.as_str(),
-            alpha: 255,
+            alpha,
         }
     }
 }
@@ -3058,8 +3058,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             }
             RichPrimitive::PositionedText(pt_data) => {
                 let rgb = self.lut.resolve_resolved(style.color);
-                let mut placement = TextPlacement::from_rich(pt_data.as_ref());
-                placement.alpha = style.alpha;
+                let placement = TextPlacement::from_rich(pt_data.as_ref(), style.alpha);
                 self.draw_text_with_shx(&placement, rgb, clip_mask, clip_rect_opt);
             }
         }
