@@ -2060,4 +2060,109 @@ mod tests {
         let w_multi = estimate_cad_text_width("AB\n\u{56FE}\u{53F7}", 5.0, f64::NAN);
         assert!((w_multi - 2.0 * 5.0 * 0.85).abs() < 1e-9);
     }
+
+    /// #776: a block-less dimension must report the same text the renderer draws from its
+    /// resolved DimStyle (DIMLUNIT=4 feet-and-inches + stacked fraction), not a decimal number.
+    #[test]
+    fn blockless_dimension_text_uses_resolved_style_dimlunit() {
+        let mut doc = CadDocument::new();
+        let mut ds = DimStyle::new("E4".to_string());
+        ds.dimlunit = 4;
+        ds.dimdec = 4;
+        ds.dimfrac = 0;
+        doc.dim_styles.add(ds).unwrap();
+        let mut d = DimensionLinear::horizontal(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(102.53, 0.0, 0.0),
+        );
+        d.base.style_name = "E4".to_string();
+        let dim = Dimension::Linear(d);
+        assert_eq!(
+            resolve_dimension_text(&doc, &dim, 1.0),
+            "8'-6 1/2\"",
+            "block-less dimension must use the same feet-and-inches formatter as render"
+        );
+
+        // An explicit text override still wins over the resolved style formatter.
+        let mut over = DimensionLinear::horizontal(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(102.53, 0.0, 0.0),
+        );
+        over.base.style_name = "E4".to_string();
+        over.base.text = "SEE PLAN".to_string();
+        assert_eq!(
+            resolve_dimension_text(&doc, &Dimension::Linear(over), 1.0),
+            "SEE PLAN"
+        );
+    }
+
+    /// #776 review: `insert_scale` must still scale the shown value, and angular dimensions
+    /// must not use the linear `DIMLUNIT` formatter.
+    #[test]
+    fn blockless_dimension_text_honors_insert_scale_and_skips_angular() {
+        let mut doc = CadDocument::new();
+        let mut ds = DimStyle::new("E4");
+        ds.dimlunit = 4;
+        ds.dimdec = 4;
+        ds.dimfrac = 0;
+        doc.dim_styles.add(ds).unwrap();
+
+        let mut d = DimensionLinear::horizontal(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(6.0, 0.0, 0.0),
+        );
+        d.base.style_name = "E4".to_string();
+        let dim = Dimension::Linear(d);
+        assert_eq!(resolve_dimension_text(&doc, &dim, 1.0), "6\"");
+        assert_eq!(
+            resolve_dimension_text(&doc, &dim, 2.0),
+            "1'",
+            "insert_scale must participate in the non-decimal formatted value"
+        );
+
+        let mut ang = DimensionAngular3Pt::new(
+            Vector3::ZERO,
+            Vector3::new(10.0, 0.0, 0.0),
+            Vector3::new(10.0, 10.0, 0.0),
+        );
+        ang.base.style_name = "E4".to_string();
+        let ang_text = resolve_dimension_text(&doc, &Dimension::Angular3Pt(ang), 1.0);
+        assert_eq!(ang_text, "45", "angular dimensions must ignore DIMLUNIT");
+        assert!(!ang_text.contains('\''), "{ang_text}");
+    }
+
+    /// #776 review: non-decimal formatting must not add R/Ø glyphs that the default decimal
+    /// path never added for the same block-less dimension.
+    #[test]
+    fn blockless_radius_dimension_keeps_decimal_prefix_behavior() {
+        let mut doc = CadDocument::new();
+        let mut ds = DimStyle::new("E4");
+        ds.dimlunit = 4;
+        ds.dimdec = 4;
+        ds.dimfrac = 0;
+        doc.dim_styles.add(ds).unwrap();
+        let mut dec = DimStyle::new("DEC");
+        dec.dimlunit = 2;
+        doc.dim_styles.add(dec).unwrap();
+
+        let mut radius = acadrust::entities::DimensionRadius::new(
+            Vector3::ZERO,
+            Vector3::new(12.0, 0.0, 0.0),
+        );
+        radius.base.style_name = "E4".to_string();
+        let e4 = resolve_dimension_text(&doc, &Dimension::Radius(radius.clone()), 1.0);
+        assert_eq!(e4, "1'");
+        assert!(
+            !e4.contains(['R', '\u{2205}', '\u{00d8}']),
+            "non-decimal style must not gain a radius prefix: {e4}"
+        );
+
+        radius.base.style_name = "DEC".to_string();
+        let dec_text = resolve_dimension_text(&doc, &Dimension::Radius(radius), 1.0);
+        assert_eq!(dec_text, "12");
+        assert!(
+            !dec_text.contains(['R', '\u{2205}', '\u{00d8}']),
+            "decimal style has no radius prefix: {dec_text}"
+        );
+    }
 }
