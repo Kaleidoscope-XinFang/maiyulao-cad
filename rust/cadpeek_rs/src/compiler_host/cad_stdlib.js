@@ -2124,8 +2124,7 @@ class EditTransaction {
     if (typeof oldName !== "string" || !oldName.trim() || typeof newName !== "string" || !newName.trim()) {
       throw new CoachError("COACH_INVALID_BLOCK", "renameBlock(oldName, newName) requires non-empty strings");
     }
-    this._ops.push({ op: "rename_block", old_name: oldName, new_name: newName });
-    return this;
+    return this._pushDeriveOp({ op: "rename_block", old_name: oldName, new_name: newName });
   }
 
   blockify(name, targets, opts) {
@@ -2145,8 +2144,7 @@ class EditTransaction {
     if (o.base_point) op.base_point = __checkPt(o.base_point, "blockify.base_point");
     if (typeof o.layer === "string" && o.layer.trim()) op.layer = o.layer;
     if (typeof o.id === "string" && o.id.trim()) op.id = o.id;
-    this._ops.push(op);
-    return this;
+    return this._pushDeriveOp(op);
   }
 
   replaceStrokesWithText(targets, x, y, value, opts) {
@@ -2156,9 +2154,12 @@ class EditTransaction {
     }
     const tmp = new Drawing({ units: this._units, _collector: true });
     tmp.text(x, y, value, opts);
-    this.delete(items);
-    this.add(tmp._entities[0]);
-    return this;
+    // Undoing a replacement must restore the strokes as well as remove the text.
+    const self = this;
+    return this._withStep(function () {
+      self.delete(items);
+      return self.add(tmp._entities[0]);
+    });
   }
 
   protect(opts) {
