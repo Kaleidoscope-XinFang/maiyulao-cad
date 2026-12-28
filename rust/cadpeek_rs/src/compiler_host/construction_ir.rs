@@ -686,6 +686,15 @@ impl ConstructionIr {
                 ));
             }
         }
+        // Older snapshots could contain a feature's output after the node became
+        // an assertion, or a solved sketch after it became a different feature.
+        if ir.cached_entities.keys().any(|id| {
+            ir.nodes.get(id).is_some_and(|n| n.kind == IrNodeKind::Assert)
+        }) || ir.cached_sketches.keys().any(|id| {
+            ir.nodes.get(id).is_some_and(|n| n.kind != IrNodeKind::Sketch)
+        }) {
+            ir.evaluate_all_inner()?;
+        }
         Ok(ir)
     }
 
@@ -747,15 +756,18 @@ impl ConstructionIr {
         let (graph, _idx) = self.build_dependency_graph()?;
         let topo_features = extract_topo_features(&graph)?;
 
-        self.cached_entities.retain(|k, _| self.nodes.contains_key(k));
-        self.cached_sketches.retain(|k, _| self.nodes.contains_key(k));
+        // Rebuild from the current graph. An assertion has no geometry of its own
+        // and only a sketch produces a solve result.
+        self.cached_entities.clear();
+        self.cached_sketches.clear();
 
         for id in &topo_features {
             self.eval_single_node(id)?;
         }
 
         self.stale_params.clear();
-        self.revision += 1;
+        self.revision = self.revision.checked_add(1)
+            .ok_or("COACH_IR_INVALID_JSON: revision overflow")?;
         let report = PatchReport {
             revision: self.revision,
             changed_roots: vec!["*".to_owned()],
@@ -787,7 +799,7 @@ impl ConstructionIr {
             return Ok(());
         }
         let snapshot = self.clone();
-        if let Err(err) = self.run_incremental_patch(Vec::new(), true) {
+        if let Err(err) = self.run_incremental_patch(Vec::new(), Vec::new(), true) {
             *self = snapshot;
             return Err(err);
         }
@@ -839,7 +851,7 @@ impl ConstructionIr {
                 changed_roots.push(param_graph_key(name));
             }
         }
-        self.run_incremental_patch(changed_roots, allow_protected)
+        self.run_incremental_patch(changed_roots, Vec::new(), allow_protected)
     }
 
     /// Transactionally replace or update a node specification and recompute only
@@ -866,8 +878,15 @@ impl ConstructionIr {
                 new_node.id
             ));
         }
+        let loses_geometry = new_node.kind == IrNodeKind::Assert
+            && self.nodes.get(id).is_some_and(|n| n.kind != IrNodeKind::Assert);
         self.nodes.insert(id.to_owned(), new_node);
-        match self.run_incremental_patch(vec![id.to_owned()], allow_protected) {
+        self.cached_entities.remove(id);
+        self.cached_sketches.remove(id);
+        // Geometry -> assertion drops the old implicit edges to global checks.
+        // Revalidate them just as for removal, even though the ID still exists.
+        let checks = if loses_geometry { self.global_asserts() } else { Vec::new() };
+        match self.run_incremental_patch(vec![id.to_owned()], checks, allow_protected) {
             Ok(report) => Ok(report),
             Err(err) => {
                 *self = snapshot;
@@ -890,7 +909,7 @@ impl ConstructionIr {
         let snapshot = self.clone();
         let id = node.id.clone();
         self.nodes.insert(id.clone(), node);
-        match self.run_incremental_patch(vec![id], true) {
+        match self.run_incremental_patch(vec![id], Vec::new(), true) {
             Ok(report) => Ok(report),
             Err(err) => {
                 *self = snapshot;
@@ -933,13 +952,7 @@ impl ConstructionIr {
         self.cached_entities.remove(id);
         self.cached_sketches.remove(id);
 
-        let global_asserts: Vec<String> = self
-            .nodes
-            .values()
-            .filter(|n| n.kind == IrNodeKind::Assert && is_global_assert(n))
-            .map(|n| n.id.clone())
-            .collect();
-        match self.run_incremental_patch(global_asserts, allow_protected) {
+        match self.run_incremental_patch(Vec::new(), self.global_asserts(), allow_protected) {
             Ok(mut report) => {
                 report.changed_roots = vec![format!("removed:{id}")];
                 self.last_patch = Some(report.clone());
@@ -952,9 +965,18 @@ impl ConstructionIr {
         }
     }
 
+    fn global_asserts(&self) -> Vec<String> {
+        self.nodes
+            .values()
+            .filter(|n| n.kind == IrNodeKind::Assert && is_global_assert(n))
+            .map(|n| n.id.clone())
+            .collect()
+    }
+
     fn run_incremental_patch(
         &mut self,
         mut changed_roots: Vec<String>,
+        checks: Vec<String>,
         allow_protected: bool,
     ) -> Result<PatchReport, String> {
         for name in &self.stale_params {
@@ -966,7 +988,10 @@ impl ConstructionIr {
         let (graph, index_map) = self.build_dependency_graph()?;
         let topo_features = extract_topo_features(&graph)?;
 
-        let (mut dirty_set, parents) = collect_dirty_via_bfs(&graph, &index_map, &changed_roots);
+        // Implicit checks and their dependents are dirty, but the caller only
+        // changed the actual roots. Preserve that distinction in PatchReport.
+        let roots = changed_roots.iter().chain(&checks);
+        let (mut dirty_set, parents) = collect_dirty_via_bfs(&graph, &index_map, roots);
 
         // Ensure any uncached non-assert node (e.g. if patched before evaluate_all) is evaluated.
         for id in &topo_features {
@@ -1005,7 +1030,8 @@ impl ConstructionIr {
         }
 
         self.stale_params.clear();
-        self.revision += 1;
+        self.revision = self.revision.checked_add(1)
+            .ok_or("COACH_IR_INVALID_JSON: revision overflow")?;
         let report = PatchReport {
             revision: self.revision,
             changed_roots,
@@ -1394,10 +1420,10 @@ fn extract_topo_features(graph: &DiGraph<String, &'static str>) -> Result<Vec<St
         .collect())
 }
 
-fn collect_dirty_via_bfs(
+fn collect_dirty_via_bfs<'a>(
     graph: &DiGraph<String, &'static str>,
     index_map: &HashMap<String, NodeIndex>,
-    changed_roots: &[String],
+    changed_roots: impl Iterator<Item = &'a String>,
 ) -> (HashSet<String>, HashMap<NodeIndex, NodeIndex>) {
     let mut dirty = HashSet::new();
     let mut parents: HashMap<NodeIndex, NodeIndex> = HashMap::new();
