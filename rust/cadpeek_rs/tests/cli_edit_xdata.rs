@@ -133,6 +133,85 @@ fn assert_data(doc: &CadDocument, hex: &str, expected: &[XDataValue], what: &str
     assert!(equal, "{what}: {actual:?} instead of {expected:?}");
 }
 
+fn hatch_data(x: f64, y: f64) -> Vec<XDataValue> {
+    vec![
+        XDataValue::Position3D(Vector3::new(x, y, 33.)),
+        XDataValue::Point3D(Vector3::new(41., 42., 43.)),
+        XDataValue::Displacement3D(Vector3::new(4., 5., 6.)),
+        XDataValue::Direction3D(Vector3::UNIT_Y),
+        XDataValue::Distance(5.),
+    ]
+}
+
+#[test]
+fn translated_hatches_move_world_positions_once_and_keep_local_data() {
+    let dir = hermetic_tempdir();
+    for ext in ["dxf", "dwg"] {
+        let src = dir.path().join(format!("hatches.{ext}"));
+        let spec = json!({"units": "mm", "entities": [
+            {"type":"rect","id":"outer","from":[0,0],"to":[100,100]},
+            {"type":"hatch","pattern":"SOLID","refs":["outer"],"associative":true},
+            {"type":"hatch","pattern":"ANSI31","pattern_scale":2,"pattern_angle":17,
+             "origin":[210,30],"points":[[200,0],[300,0],[300,100],[200,100]]},
+            {"type":"circle","id":"disk","center":[450,50],"radius":50},
+            {"type":"hatch","pattern":"SOLID","refs":["disk"],"associative":true}
+        ]});
+        let created = _rust_core::drawing::create(&spec, path_str(&src)).unwrap();
+        let id = |i: usize| created["entities"][i]["handle_hex"].as_str().unwrap();
+        let mut source = read(&src);
+        let mut app = AppId::new(APP);
+        app.handle = source.allocate_handle();
+        source.app_ids.add(app).unwrap();
+        for i in [1, 2, 4] {
+            let common = source.get_entity_mut(handle(id(i))).unwrap().common_mut();
+            let mut record = ExtendedDataRecord::new(APP);
+            record.values = hatch_data(11., 22.);
+            common.raw_record = None;
+            common.extended_data.add_record(record);
+        }
+        if ext == "dwg" {
+            DwgWriter::write_to_file(&src, &source).unwrap();
+        } else {
+            DxfWriter::new(&source).write_to_file(&src).unwrap();
+        }
+        let version = _rust_core::scene_ir::drawing_snapshot_version(&src).unwrap();
+        for op in ["move", "copy"] {
+            let out = dir.path().join(format!("{op}.{ext}"));
+            let mut ops = vec![
+                json!({"op":op, "handle_hex":id(2), "etype":"HATCH", "delta":[20,-5]}),
+                json!({"op":"move", "handle_hex":id(0), "etype":"LWPOLYLINE", "delta":[20,-5]}),
+                json!({"op":"move", "handle_hex":id(3), "etype":"CIRCLE", "delta":[20,-5]}),
+            ];
+            // Exercise both implicit propagation and an explicit matching transform.
+            if op == "copy" {
+                ops.push(json!({"op":"move","handle_hex":id(1),"etype":"HATCH","delta":[20,-5]}));
+            }
+            let request = json!({"snapshot_version":version, "operations":ops});
+            let input = out.with_extension("edit.json");
+            std::fs::write(&input, request.to_string()).unwrap();
+            let saved = _rust_core::drawing::edit_from_file_with_opts(
+                path_str(&src), path_str(&input), path_str(&out), true,
+            ).unwrap();
+            assert_eq!(saved["readback_verified"], true, "{saved}");
+            assert_eq!(saved["associations_updated"], true, "{saved}");
+
+            let doc = read(&out);
+            let pattern = if op == "copy" {
+                assert_data(&doc, id(2), &hatch_data(11., 22.), "copy source");
+                saved["changes"][0]["new_handle_hex"].as_str().unwrap()
+            } else {
+                id(2)
+            };
+            let EntityType::Hatch(fill) = entity(&doc, pattern) else { panic!("missing pattern") };
+            assert_eq!(fill.pattern_origin(), acadrust::Vector2::new(230., 25.));
+            assert_data(&doc, pattern, &hatch_data(31., 17.), op);
+            assert_data(&doc, id(1), &hatch_data(31., 17.), "whole associative hatch");
+            // Moving just a circular clip leaves the hatch's placement alone.
+            assert_data(&doc, id(4), &hatch_data(11., 22.), "clip only");
+        }
+    }
+}
+
 #[test]
 fn mirror_and_array_carry_the_data_along_as_copy_does() {
     let dir = hermetic_tempdir();
