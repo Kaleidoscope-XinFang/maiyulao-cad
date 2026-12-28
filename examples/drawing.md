@@ -1,19 +1,23 @@
 # Create an editable 2D drawing
 
-## Default Mode: Embedded JS/TS (`cad_eval` / `maiyulao-cad eval`)
+## Run a drawing script
 
-Starting from `v12.0.0`, the default MCP profile (`compiler`) exposes a single in-process JS/TS compiler tool: **`cad_eval`**. The same runtime is available on the CLI via `maiyulao-cad eval`.
+Run `maiyulao-cad eval` locally with a script you write yourself. No model or MCP client is required.
+For MCP, start `maiyulao-cad mcp`. Its single tool, **`cad_eval`**, runs the same JavaScript or TypeScript.
+Use `--workspace <dir>` on either command to choose the directory for drawing files.
+The default is the directory where the command started.
 
 ```sh
-maiyulao-cad eval --code 'return cad.dts();'
+maiyulao-cad eval --dts
 maiyulao-cad eval --file examples/apartment.js --json
 maiyulao-cad eval --file examples/flange-sketch-ir.js --json
 ```
 
-Pass the same script body to MCP `cad_eval` as `{"code": "..."}`. Use:
+The first command prints the API declarations. In MCP, pass `{"code":"return cad.dts();"}` to `cad_eval`.
+For the other two commands, run from the repository root or pass the contents of each script as the tool's `code` string.
 
-- `new cad.Drawing({ units: "mm" })` for fluent parametric creation (plus `.raw(entitySpec)` for writer entity types not yet wrapped as methods, such as `ellipse`, `spline`, `hatch`, `leader`, `multileader`, `table`, `wipeout`, and `attdef`).
-- `cad.create(fullSpec, out)` when you want to pass the full declarative JSON schema directly from JS (including `linetypes`, `dimension_styles`, `text_styles`, `layouts`, and `operations`).
+- `new cad.Drawing({ units: "mm" })` for building geometry with methods such as `.ellipse()`, `.spline()` and `.hatch()`. Use `.raw(entitySpec)` for an individual declarative entity.
+- `cad.create(fullSpec, out)` for a whole drawing specification, including `linetypes`, `dimension_styles`, `text_styles`, `layouts` and `operations`.
 - `cad.open(path)` + `.beginEdit().move(...).protect(...).commit(out)` for safe transactional edits.
 - `cad.sketch()` for 2D constraint solving and `cad.ir()` for parametric dependency graphs with rollback assertions.
 
@@ -30,11 +34,10 @@ The script writes `moved.dwg`. It selects the south Door900 instance in Model sp
 
 The underlying `cad.edit` operation `{op:"stretch_rect_edge", handle_hex, axis:"x", edge, destination}` changes the two vertices at an exact existing X coordinate. Use `axis:"y"` for Y. Both coordinates are absolute in the polyline's own plane. The entity must be a closed, four-vertex, axis-aligned LWPOLYLINE with straight sides. The opposite edge stays fixed. A missing edge, unchanged position, collapse or inversion fails the transaction. Include related entities explicitly in the plan.
 
-## Compatibility Mode: Declarative JSON (`annotate --create` / legacy `cad_annotate`)
+## Create a drawing from JSON
 
-The `.json` samples in this directory remain supported for CLI `annotate --create`, Python helpers, legacy MCP JSON profiles (`maiyulao-cad mcp --profile core`), and regression fixtures.
-
-Run these commands from the extracted CLI archive or the repository root with a build that lists `--create` in `maiyulao-cad schema annotate`.
+The CLI reads a drawing specification directly with `annotate --create`.
+Run these commands from the repository root. Use `maiyulao-cad annotate --help` for the available options.
 
 ```sh
 maiyulao-cad annotate --create examples/apartment.json -o apartment.dwg --json
@@ -58,26 +61,32 @@ keeps the existing drawing's point display settings.
 `text` for `value` in `text`, `mtext` and `multileader`. The same aliases work in
 `add` and `set` edit operations. Use one spelling per field; giving both is an error.
 
-## MCP and Python
+## Draw a dimensioned outline
 
-Call `cad_annotate` with these arguments to draw a 4 × 3 m outline with a width dimension.
+Save this script as `outline.js` and run `maiyulao-cad eval --file outline.js`.
+For MCP, send the same script as the `code` string of `cad_eval`.
 
-```json
-{
-  "out": "outline.dxf",
-  "create": {
-    "units": "mm",
-    "layers": [{"name": "AREA", "color": 4}],
-    "dimension_height": 120,
-    "entities": [
-      {"type": "rect", "layer": "AREA", "from": [0,0], "to": [4000,3000]},
-      {"type": "dimension", "axis": "x", "from": [0,0], "to": [4000,0], "offset": -450}
-    ]
-  }
-}
+```js
+// outline.js
+const spec = {
+  "units": "mm",
+  "layers": [{"name": "AREA", "color": 4}],
+  "dimension_height": 120,
+  "entities": [
+    {"type": "rect", "layer": "AREA", "from": [0, 0], "to": [4000, 3000]},
+    {"type": "dimension", "axis": "x", "from": [0, 0], "to": [4000, 0], "offset": -450}
+  ]
+};
+return cad.create(spec, "outline.dxf");
 ```
 
-The CLI file contains just the object inside `create`. Python accepts that same object as a dictionary.
+Check `result.readback_verified` in the eval output. Run
+`maiyulao-cad query outline.dxf --layout Model --include-points --json` to inspect
+the closed 4,000 × 3,000 mm polyline on AREA and the 4,000 mm width dimension.
+Use a new output name for each run.
+
+For `annotate --create`, save only the JSON object assigned to `spec`.
+Python accepts the same object as a dictionary. Here is how to use an existing JSON file.
 
 ```python
 import json
@@ -150,7 +159,7 @@ not editable targets.
 | `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT, MTEXT or MULTILEADER value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. `attributes` of an INSERT need their own `set`. A `set` with only layer, color, lineweight or linetype also accepts objects linked by constraints, hatches, groups or dimensions, any DIMENSION and any block reference: geometry and links stay as they are. A DIMENSION that shares its graphics block with another one cannot change layer. |
 
 To read the values a `set` changes, add `--include-properties` to `query`
-(MCP and Python: `include_properties`). Each row then has
+(`cad.query(path, {include_properties: true})` in a script or `include_properties=True` in Python). Each row then has
 `"own": {"color": "ByLayer", "linetype": "ByLayer", "lineweight": 50}`: what the
 object named by `handle_hex` stores, while `aci` and `rgb` stay the resolved
 color. `set` takes `"ByLayer"`, `"ByBlock"`, ACI numbers, linetype names and
@@ -168,8 +177,8 @@ be on the same layer without extrusion. Its `id` names the connector, not
 the two modified inputs (see `source_handles`). For a sharp corner `id.0`
 and `id.1` refer to the two input lines. Mirror and array accept LINE, ARC,
 CIRCLE, LWPOLYLINE or independent static INSERT. One output uses `id`;
-multiple results use `id.0`, `id.1`, etc. Arrays are limited by the batch's
-50,000 generated Model entities and expanded geometry budget.
+multiple results use `id.0`, `id.1`, etc. Arrays count against the batch's
+entity and expanded geometry limits.
 
 A new object keeps the extended data (XDATA) of its source, with positions
 and directions in it moved or mirrored along. This covers `copy`, `mirror`,
@@ -491,8 +500,26 @@ jq '{snapshot_version,operations:[{op:"set_parameter",parameter:"width",value:10
   maiyulao-cad annotate base.dwg --edit - -o wider.dwg --json
 ```
 
-For MCP pass the creation object to `cad_annotate` as `create` with `out`;
-then call it with `file`, a new `out` and the same `edit` object used here:
+To widen the same opening from a script, use the `base.dwg` made by the first
+command above. This sample has a single Model dimension. Get its handle and
+the snapshot together, then pass the edit to `cad.edit`. Run
+`maiyulao-cad eval --file widen.js` or send the script to `cad_eval`.
+
+```js
+// widen.js
+const path = "base.dwg";
+const q = cad.query(path, {layout: "Model", type: "DIMENSION"});
+cad.assert(!q.truncated && !q.degraded && q.entities.length === 1, "Expected one width dimension");
+return cad.edit(path, {
+  snapshot_version: q.snapshot_version,
+  operations: [{op: "set_parameter", handle_hex: q.entities[0].handle_hex,
+                parameter: "width", value: 1000}],
+  allow_lossy: false,
+  include_changes: true
+}, "wider-js.dwg");
+```
+
+In Python, use the driver handle returned by the binding operation.
 
 ```python
 from pathlib import Path
@@ -564,7 +591,7 @@ spec = {
                     "block": door["raw_block_name"], "delta": [300, 0]}],
 }
 Path("moves.json").write_text(json.dumps(spec), encoding="utf-8")
-print(edit_drawing(source, spec, "moved.dwg"))
+print(edit_drawing(source, spec, "moved-python.dwg"))
 ```
 
 The CLI accepts the same specification as a file or via `--edit -` on stdin.
@@ -575,17 +602,39 @@ maiyulao-cad annotate apartment.dwg --edit moves.json -o moved-cli.dwg --json
 maiyulao-cad render moved-cli.dwg --bbox 3310,-250,5710,1310 -o door.jpg --max-px 800
 ```
 
-For MCP, call `cad_query` with `file`, `instances: true` and `layout: "Model"`. Pass the specification as the inline `edit` argument of `cad_annotate` with `file` and a fresh `out` of the same format. See `schema annotate` for `edit_schema`.
+To do both steps in one `cad_eval` call or with `maiyulao-cad eval --file move-door.js`,
+use the `apartment.dwg` created from `examples/apartment.json` above.
+Request `include_changes` in the transaction to get the original and final coordinates.
 
-For the legacy move_insert operation, use 1–1,024 distinct top-level Model INSERT handles per request. Supply a nonzero world XY displacement in drawing units. Disable automatic UCS rotation when deriving a displacement from query coordinates. Nested, dynamic, array, attributed, linked, tilted and locked targets are unsupported, as are drawings with external references. A stale snapshot or a failed operation stops the batch before publication. Re-query after an input change.
+```js
+// move-door.js
+const path = "apartment.dwg";
+const q = cad.query(path, {instances: true, layout: "Model", no_rotate: true, limit: 0});
+const doors = q.instances.filter(i =>
+  i.raw_block_name === "Door900" && i.x === 3900 && i.y === 180
+);
+cad.assert(!q.truncated && !q.degraded && doors.length === 1, "Expected one matching door");
+const door = doors[0];
+return cad.edit(path, {
+  snapshot_version: q.snapshot_version,
+  operations: [{op: "move_insert", handle_hex: door.handle_hex,
+                block: door.raw_block_name, delta: [300, 0]}],
+  allow_lossy: false,
+  include_changes: true
+}, "moved-js.dwg");
+```
+
+For `move_insert`, use distinct top-level Model INSERT handles from one snapshot. Supply a nonzero world XY displacement in drawing units. Disable automatic UCS rotation when deriving a displacement from query coordinates. Nested, dynamic, array, attributed, linked, tilted and locked targets are unsupported, as are drawings with external references. A stale snapshot or a failed operation stops the batch before publication. Re-query after an input change.
 
 Check `changes` and `readback_verified`, then inspect the rendered result. The writer checks selected native properties after reopening the file. This check cannot certify every third-party CAD property or design constraint. The example deliberately leaves the wall opening in place. With `associations_updated: false`, the moved door no longer fits that opening. Review the surrounding geometry before using the result.
 
 ## Check dependencies and verify intent before publishing
 
-Use `query drawing.dwg --dependencies 362 --json` (MCP `cad_query` or
-Python `query_entities` with `dependencies="362"`). This is a direct,
-read-only handle lookup, not a spatial filter. `outgoing` follows
+Use `maiyulao-cad query drawing.dwg --dependencies 362 --json` or
+`query_entities("drawing.dwg", dependencies="362")` in Python.
+Use one of these entry points for dependency lookup. The script API
+`cad.query` does not implement `dependencies`. This read-only lookup follows
+a handle directly. `outgoing` follows
 stored references; `incoming` lists records pointing back. A reactor can
 point to an associative dependency that itself reads or writes this entity.
 Inspect `owner_type`, `read`, `write`, and explicit parameter rules. A null
@@ -593,8 +642,9 @@ Inspect `owner_type`, `read`, `write`, and explicit parameter rules. A null
 Native constraint groups are not solved. Reciprocal ordinary GROUP links
 can survive in-place move, rotate and scale, not copy or deletion.
 
-Pass the same edit object to CLI, MCP or Python. For example, after checking
-the target is a LINE, test the far endpoint and forbid extra changes:
+Pass the edit object to `annotate --edit`, `cad.edit` or Python's `edit_drawing`.
+In a script, set `include_impact: true` in the transaction to request the detailed impact.
+For example, after checking the target is a LINE, test the far endpoint and forbid extra changes.
 
 ```python
 from cadpeek import edit_drawing, query_entities
@@ -714,7 +764,7 @@ independently of unit calibration.
 
 ## Edit multiple native entities
 
-Use `query --layout Model --no-rotate --json` for primitive handles or `--instances` for inserts. Choose source document 0 and an empty block path for model primitives. Each request accepts up to 1,024 distinct handles from one snapshot. Include the exact `etype` and `handle_hex` for each operation. For INSERT also supply `block` from `raw_block_name`. Use the same spec for CLI, MCP and Python.
+Use `query --layout Model --no-rotate --json` for primitive handles or `--instances` for inserts. Choose source document 0 and an empty block path for model primitives. Use distinct handles from one snapshot. The default edit budget is 10,000 operations. Include the exact `etype` and `handle_hex` for each operation. For INSERT also supply `block` from `raw_block_name`. Use the same spec with `annotate --edit`, `cad.edit` and `edit_drawing`.
 
 | Operation | Additional fields | Result |
 | --- | --- | --- |
@@ -813,8 +863,10 @@ jq --arg h "$h" '{snapshot_version,operations:[{op:"set_parameter",parameter:"wi
 maiyulao-cad render revised.dwg --layout A4 --plot -o revised.pdf --json
 ```
 
-`cad_query(suggest_links=...)`, `cad_annotate(edit=...)` and
-`cad_render(plot=true, layout="A4", ...)` expose the same stages via MCP.
+Use the CLI above or Python for link suggestions and physical plotting.
+In `cad_eval`, use `cad.edit("plan.dwg", reviewedRequest, "bound.dwg")`
+with the reviewed proposal. `cad.query` does not implement `suggest_links`,
+and `cad.render` rejects `plot: true`.
 Python uses `cadpeek.query_entities(path, suggest_links=h)`,
 `cadpeek.edit_drawing(path, reviewed_request, out)` and
 `cadpeek.export_pdf(out, "revised.pdf", layout="A4", plot=True)`.
@@ -839,9 +891,9 @@ for the physical page. Print at actual size, not "fit to page".
   widths continue to scale with geometry. Non-plot layers are hidden.
 - `plot_style` stores a filename only. Supply the matching table explicitly
   with `--ctb pens.ctb` (ACI mapping) or `--ctb pens.stb --stb-layers
-  '{"WALL":"Heavy"}'` (explicit named mapping). MCP uses `ctb` and
-  `stb_layers` as strings; Python accepts `ctb_path` and an `stb_layers`
-  dict. The plotter does not follow paths embedded in drawings or infer
+  '{"WALL":"Heavy"}'` (explicit named mapping). In Python, `export_pdf`
+  accepts `ctb_path` and an `stb_layers` dict. The script method `cad.render`
+  rejects `ctb` and `stb_layers`. The plotter does not follow paths embedded in drawings or infer
   STB assignments. Color, grayscale, screening and lineweight are supported,
   not the full set of vendor-specific plot settings. Check `degraded`,
   `missing_glyphs` and page receipts before delivery. Raster references
@@ -889,4 +941,4 @@ Set `units` to `mm`, `cm`, `m`, `in` or `ft`. Points use Model XY coordinates in
 
 Define reusable blocks in `blocks` with `name` and a nonempty `entities` list relative to [0,0]. Local entities may include linear dimensions, `attdef` and nested INSERTs of **earlier** definitions. Self-references and forward references fail. Use literal local coordinates, not Model aliases. Dimensions have cached display geometry and no associative constraint to other entities. Set `dimension_height` in drawing units to control the label size.
 
-The CLI accepts up to 16 MiB of JSON. A plan may contain up to 50,000 input entities including definitions, 1,024 layers, 1,024 blocks and 1,024 dimensions. Repeated inserts count toward the expansion limit. Creation checks the saved file before publishing it. `readback_verified` reports that check. Inspect and render the file to verify the intended geometry and label placement.
+The CLI accepts up to 64 MiB of JSON for `--create` or `--edit`. A creation request can contain up to 120,000 entities and operations combined, including entities in block definitions. It also has separate limits of 1,024 layers, 1,024 blocks and 1,024 operations. Repeated inserts count toward the expansion limit. Creation checks the saved file before publishing it. `readback_verified` reports that check. Inspect and render the file to verify the intended geometry and label placement.
