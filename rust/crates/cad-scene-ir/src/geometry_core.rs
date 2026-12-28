@@ -165,13 +165,26 @@ pub fn list_target_layouts_for_all(
     doc: &CadDocument,
     layer_states: &HashMap<String, LayerState>,
 ) -> Vec<String> {
+    list_target_layouts_with_hidden(doc, layer_states, false)
+}
+
+/// A sheet containing only frozen/off layers still contributes rows to a hidden-layer
+/// query. Explicit entity invisibility continues to apply, just as in SceneWalker.
+pub fn list_target_layouts_with_hidden(
+    doc: &CadDocument,
+    layer_states: &HashMap<String, LayerState>,
+    include_hidden_layers: bool,
+) -> Vec<String> {
     let mut out = Vec::new();
     for (raw_name, br_h) in collect_layouts(doc) {
-        let vis = layout_entities(doc, br_h)
-            .into_iter()
-            .filter(|e| entity_is_visible(e, layer_states))
-            .count();
-        if vis > 0 {
+        let has_rows = layout_entities(doc, br_h).into_iter().any(|e| {
+            if include_hidden_layers {
+                !e.common().invisible
+            } else {
+                entity_is_visible(e, layer_states)
+            }
+        });
+        if has_rows {
             out.push(raw_name);
         }
     }
