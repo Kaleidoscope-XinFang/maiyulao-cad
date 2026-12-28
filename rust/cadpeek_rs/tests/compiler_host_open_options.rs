@@ -6,7 +6,7 @@
 
 use _rust_core::compiler_host::{eval_cad_script, CompilerEvalOpts};
 use acadrust::{
-    entities::{LwPolyline, Text},
+    entities::{LwPolyline, Text, Wipeout},
     tables::Layer,
     types::Vector2,
     CadDocument, DxfWriter, EntityType, Vector3,
@@ -278,4 +278,96 @@ fn query_honours_include_hidden_from_open() {
             "default_open": 1,
         })
     );
+}
+
+#[test]
+fn document_cursors_preserve_filtered_scene_and_raw_order() {
+    let ws = temp_ws();
+    let mut doc = CadDocument::new();
+    doc.layers.add(Layer::new("NOTES")).expect("notes layer");
+    // Deliberately write C first, then B before A on the same baseline.
+    for (label, x, y, layer) in [
+        ("TAG-OTHER", 10.0, 200.0, "0"),
+        ("TAG-C", 10.0, 0.0, "NOTES"),
+        ("TAG-B", 100.0, 100.0, "NOTES"),
+        ("NOTE", 10.0, 80.0, "NOTES"),
+        ("TAG-A", 10.0, 100.0, "NOTES"),
+    ] {
+        doc.add_entity(text(label, x, y, 0.0, layer))
+            .expect("label");
+    }
+    write_dxf(&doc, ws.path(), "pages.dxf");
+    let got = eval(
+        ws.path(),
+        r#"
+        const doc = cad.open("pages.dxf");
+        const labels = rows => rows.map(row => row.text);
+        const pages = read => ({
+            all: labels(read({})),
+            joined: labels(read({ limit: 1 })).concat(labels(read({ offset: 1, limit: 3 }))),
+            tail: labels(read({ offset: 1, limit: 0 })),
+            past: read({ offset: 99, limit: 0 }).length,
+        });
+        const opts = { layer: "NOTES", type: "ANY_TEXT" };
+        return {
+            texts: pages(p => doc.texts({ layer: "NOTES", regex: "^TAG-", ...p })),
+            entities: pages(p => doc.entities({ ...opts, text: "^TAG-", regex: true, ...p })),
+            raw: pages(p => doc.rawEntities({ ...opts, ...p })),
+            unexpanded: pages(p => doc.entities({ ...opts, expand_blocks: false, ...p })),
+        };
+        "#,
+    );
+    assert_eq!(
+        got["texts"],
+        json!({
+            "all": ["TAG-A", "TAG-B", "TAG-C"],
+            "joined": ["TAG-A", "TAG-B", "TAG-C"],
+            "tail": ["TAG-B", "TAG-C"],
+            "past": 0,
+        })
+    );
+    assert_eq!(got["entities"], got["texts"]);
+    assert_eq!(
+        got["raw"],
+        json!({
+            "all": ["TAG-C", "TAG-B", "NOTE", "TAG-A"],
+            "joined": ["TAG-C", "TAG-B", "NOTE", "TAG-A"],
+            "tail": ["TAG-B", "NOTE", "TAG-A"],
+            "past": 0,
+        })
+    );
+    assert_eq!(got["unexpanded"], got["raw"]);
+}
+
+#[test]
+fn text_pages_apply_bounds_and_wipeout_visibility_before_offset() {
+    let ws = temp_ws();
+    let mut doc = CadDocument::new();
+    for (label, x) in [("OUTSIDE", 0.0), ("MASKED", 100.0), ("VISIBLE", 200.0)] {
+        doc.add_entity(text(label, x, 0.0, 0.0, "0"))
+            .expect("label");
+    }
+    let boundary = [
+        Vector2::new(80.0, -20.0),
+        Vector2::new(150.0, -20.0),
+        Vector2::new(150.0, 20.0),
+        Vector2::new(80.0, 20.0),
+    ];
+    doc.add_entity(EntityType::Wipeout(Wipeout::polygonal(&boundary, 0.0)))
+        .expect("wipeout");
+    write_dxf(&doc, ws.path(), "masked.dxf");
+    let got = eval(
+        ws.path(),
+        r#"
+        const doc = cad.open("masked.dxf");
+        const bbox = [70, -30, 250, 30];
+        const page = opts => doc.texts({ bbox, limit: 1, ...opts }).map(row => row.text);
+        return [
+            page({}), page({ offset: 1 }),
+            page({ include_occluded: true, bbox: "70,-30,250,30" }),
+            page({ include_occluded: true, offset: 1 }),
+        ];
+        "#,
+    );
+    assert_eq!(got, json!([["VISIBLE"], [], ["MASKED"], ["VISIBLE"]]));
 }
